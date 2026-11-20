@@ -1,19 +1,31 @@
 # AGENTS.md
 
-This file provides guidance to AI coding agents working in this repository.
+Guidance for AI coding agents and contributors working in this repository.
 
-## Repository state
+## Where to start
 
 Per-user secrets for Nebari workloads: users store API keys once, tied to their Keycloak identity, and the secrets they enable for an app arrive as files in that app's pods.
 
-As of the initial commit, `main` holds only the README, license and `.gitignore`. Everything else is design-stage and lives on the `docs/user-secrets-design` branch (PR #1):
-
 - `docs/design/user-secrets.md`: the design doc. Read this first.
-- `docs/design/user-secrets-spec.md`: the detailed spec (types, method signatures, program layout, call stacks, test seams, Journeys that define done). The `### Program layout` section is the source of truth for where future code goes.
+- `docs/design/user-secrets-spec.md`: the detailed spec (types, method signatures, program layout, call stacks, test seams, Journeys that define done). The `### Program layout` section is the source of truth for where code goes.
+- `docs/architecture/contracts.md` and `docs/architecture/patterns.md`: the contracts and patterns the code follows.
 - `cluster/`: the two ValidatingAdmissionPolicies, their bindings, a kustomization, and `REVIEW.md` for cluster-scoped review.
 - `test/policy/`: the admission test matrix and transcripts for Kubernetes 1.30, 1.32 and 1.34.
 
-There is no service code yet. Do not invent build commands for it; check the spec's program layout before creating files.
+## Contracts
+
+Contracts are documented in `docs/architecture/contracts.md`. Changing a contract updates that file in the same PR.
+
+## Conventions
+
+- Layout is `cmd/<binary>` plus `internal/<pkg>`.
+- OpenTelemetry: every exported function in `internal/` that takes a `context.Context` starts a span from `otel.Tracer("nebari-user-secrets")` named `<package>.<Function>`. Errors go to `span.RecordError`. Pure value helpers without a ctx are exempt.
+- Logging: `slog` JSON only in `cmd/` and `internal/httpapi`. Audit events go through `AuditSink`.
+- No value, token or data key appears in any log, audit line, error message, response or pod spec.
+- Go tests are table-driven. Constructors take interfaces and return concrete types.
+- Before a commit: `make lint test`.
+- `cluster/kustomization.yaml` injects the service namespace from `install-config.yaml` into policy A's `serviceAccount` variable and policy B's `paramRef.namespace`. Change the namespace there, not in `policies.yaml`.
+- The transcripts in `test/policy/results/*.txt` are checked in as evidence; regenerate them with `run-all.sh` when the policies change.
 
 ## Commands
 
@@ -27,9 +39,9 @@ kubectl kustomize cluster/                   # render the cluster bundle
 
 `run.sh` prints one `PASS`/`FAIL` line per case. To run a single case, there is no filter flag; comment out other `expect` calls or run that `kubectl ... --dry-run=server` command by hand.
 
-## Architecture (planned)
+## Architecture
 
-Planned implementation per the spec: Go service (`cmd/user-secrets`, `cmd/user-secrets-init`, `internal/{model,auth,podidentity,guard,store,service,audit,httpapi,ui,initfiles}`), a Helm chart in `chart/`, the cluster bundle in `cluster/`, and a single-file, standard-library-only Python helper `python/nebari_user_secrets.py` that consumer packs vendor. Repo layout follows `nebari-operator`.
+A Go service and a Helm chart in `chart/`, plus the cluster bundle in `cluster/`. A mutating webhook adds the delivery pieces to labelled pods; packs vendor nothing. The program layout in the spec lists every package.
 
 The service returns a secret only when three checks hold:
 
@@ -39,7 +51,7 @@ The service returns a secret only when three checks hold:
 
 The trust for check 3 comes from two admission policies, split on purpose:
 
-- **Policy A `user-secrets-pod-guard`** (no params, always on): label/annotation consistency and immutability (including `pods/status`), labelled pod spec immutable, no ephemeral containers, only kubelets mint `user-secrets` tokens, service account may only create dry-run probe pods.
+- **Policy A `user-secrets-pod-guard`** (no params, always on): label/annotation consistency and immutability (including `pods/status`), labelled pod spec immutable, no ephemeral containers, no user-secrets metadata on Bindings (`pods/binding` and the legacy `bindings`), only kubelets mint `user-secrets` tokens, service account may only create dry-run probe pods.
 - **Policy B `user-secrets-creators`** (params from the `user-secrets-creators` ConfigMap, labelled pods only): requester must be a registered creator for that namespace and app.
 
 The split exists because a missing param ConfigMap must deny only labelled pod creates, not every pod in the cluster (`Deny`) and not disable the guard (`Allow`). Keep it that way when editing `cluster/policies.yaml`.
@@ -48,9 +60,4 @@ The split exists because a missing param ConfigMap must deny only labelled pod c
 
 **Delivery** is files, not env vars: `/var/run/nebari/secrets/NEBARI_SECRET_<SUFFIX>`, mode `0440`, in a 1 MiB memory `emptyDir`, written by the `user-secrets-init` init container. The fixed `NEBARI_SECRET_` prefix is a security property (blocks names like `LD_PRELOAD`); do not make it configurable. Env vars are optional via the `user-secrets-env` wrapper.
 
-**Consumers** (`data-science-pack`, `dask-gateway-pack`) integrate off by default (`userSecrets.enabled: false`) and register via values only; the service and cluster bundle must not change to add a consumer. The 11-point consumer contract is in the design doc.
-
-## Repo conventions
-
-- `cluster/kustomization.yaml` injects the service namespace from `install-config.yaml` into policy A's `serviceAccount` variable and policy B's `paramRef.namespace`. Change the namespace there, not in `policies.yaml`.
-- The transcripts in `test/policy/results/*.txt` are checked in as evidence; regenerate them with `run-all.sh` when the policies change.
+**Consumers** (`data-science-pack`, `dask-gateway-pack`) integrate off by default (`userSecrets.enabled: false`) and register via values only; the service and cluster bundle must not change to add a consumer. The 10-point consumer contract is in the design doc.
