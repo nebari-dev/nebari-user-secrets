@@ -29,20 +29,32 @@ const ns = "us"
 
 type writeEvent struct{ owner, actor, secret, action string }
 
+type readEvent struct {
+	owner, reader, secret string
+	claim                 model.PodClaim
+	mode                  model.GuardMode
+}
+
+type keyEvent struct{ event, owner, actor, detail string }
+
 type fakeAudit struct {
 	mu     sync.Mutex
 	events []writeEvent
-	keys   []string // "<event> <owner> <detail>"
+	reads  []readEvent
+	keys   []keyEvent
 }
 
-func (f *fakeAudit) SecretRead(context.Context, string, string, string, model.PodClaim, model.GuardMode) {
+func (f *fakeAudit) SecretRead(_ context.Context, owner, reader, secret string, c model.PodClaim, g model.GuardMode) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads = append(f.reads, readEvent{owner, reader, secret, c, g})
 }
 func (f *fakeAudit) ResolveDenied(context.Context, model.PodIdentity, string) {}
 func (f *fakeAudit) GuardChanged(context.Context, string, string, string)     {}
-func (f *fakeAudit) KeyEvent(_ context.Context, event, owner, _, detail string) {
+func (f *fakeAudit) KeyEvent(_ context.Context, event, owner, actor, detail string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.keys = append(f.keys, event+" "+owner+" "+detail)
+	f.keys = append(f.keys, keyEvent{event, owner, actor, detail})
 }
 func (f *fakeAudit) SecretWrite(_ context.Context, owner, actor, secret, action string) {
 	f.mu.Lock()
@@ -646,11 +658,11 @@ func TestUnreadableRecordAudited(t *testing.T) {
 		do     func(*env) error
 		want   string
 	}{
-		{"write under a damaged data key", corrupt, upsert, "decrypt_failed sub-alice s"},
-		{"write, other owner", nil, upsert, "decrypt_failed sub-alice owner_mismatch"},
-		{"write, other schema", func(r *model.OwnerRecord) { r.SchemaVersion = 9 }, upsert, "decrypt_failed sub-alice invalid_record"},
-		{"delete, other owner", nil, func(e *env) error { return e.svc.Delete(ctx, alice, "s") }, "decrypt_failed sub-alice owner_mismatch"},
-		{"list, other owner", nil, func(e *env) error { _, err := e.svc.ListForOwner(ctx, alice); return err }, "decrypt_failed sub-alice owner_mismatch"},
+		{"write under a damaged data key", corrupt, upsert, "s"},
+		{"write, other owner", nil, upsert, "owner_mismatch"},
+		{"write, other schema", func(r *model.OwnerRecord) { r.SchemaVersion = 9 }, upsert, "invalid_record"},
+		{"delete, other owner", nil, func(e *env) error { return e.svc.Delete(ctx, alice, "s") }, "owner_mismatch"},
+		{"list, other owner", nil, func(e *env) error { _, err := e.svc.ListForOwner(ctx, alice); return err }, "owner_mismatch"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -674,8 +686,8 @@ func TestUnreadableRecordAudited(t *testing.T) {
 			if err := tt.do(e); !errors.Is(err, crypto.ErrDecrypt) {
 				t.Errorf("err = %v, want ErrDecrypt", err)
 			}
-			if len(e.audit.keys) != 1 || e.audit.keys[0] != tt.want {
-				t.Errorf("key events %q, want %q", e.audit.keys, tt.want)
+			if len(e.audit.keys) != 1 || e.audit.keys[0] != (keyEvent{"decrypt_failed", alice.Sub, "", tt.want}) {
+				t.Errorf("key events %+v, want decrypt_failed %q", e.audit.keys, tt.want)
 			}
 			if !bytes.Equal(before, e.raw(t, alice.Sub)) {
 				t.Error("record changed")
