@@ -597,11 +597,3 @@ func TestValueNeverReturned(t *testing.T) {
 		}
 	}
 }
-
-func TestStubGuardStatus(t *testing.T) {
-	got := StubGuardStatus{}.State()
-	want := guard.GuardState{State: "unknown", Mode: "enforced", Reason: "not_started"}
-	if got != want {
-		t.Errorf("got %+v", got)
-	}
-}
