@@ -5,6 +5,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 
@@ -29,7 +30,16 @@ type Config struct {
 	Guard      Guard           `json:"guard"`
 	Limits     service.Limits  `json:"limits"`
 	Kubernetes Kubernetes      `json:"kubernetes"`
-	InitImage  string          `json:"initImage"`
+	// InitImage is the image of the init container the injector adds to
+	// labelled pods (the service image unless overridden).
+	InitImage string `json:"initImage"`
+	// ResolveURL is the resolve endpoint the injected init container calls;
+	// it defaults to the service's in-cluster URL in Namespace.
+	ResolveURL string `json:"resolveURL"`
+	// InitTokenSeconds is the lifetime of the projected token the injector
+	// mounts into the init container, 600 to 86400; it defaults to the API
+	// server's minimum, 600.
+	InitTokenSeconds int64 `json:"initTokenSeconds"`
 }
 
 // Kubernetes sets the client rate limit for the store, master key and pod
@@ -39,6 +49,14 @@ type Kubernetes struct {
 	QPS   float32 `json:"qps"`
 	Burst int     `json:"burst"`
 }
+
+// MinInitTokenSeconds is the API server's minimum projected token lifetime,
+// and the default. MaxInitTokenSeconds (one day) bounds the lifetime of a
+// token the init container needs for about 30 seconds.
+const (
+	MinInitTokenSeconds int64 = 600
+	MaxInitTokenSeconds int64 = 86400
+)
 
 // Kubernetes client defaults.
 const (
@@ -96,6 +114,12 @@ func Load(path string) (*Config, error) {
 	if c.Kubernetes.Burst == 0 {
 		c.Kubernetes.Burst = DefaultKubernetesBurst
 	}
+	if c.ResolveURL == "" && c.Namespace != "" {
+		c.ResolveURL = "https://user-secrets." + c.Namespace + ".svc:8443/api/v1/resolve"
+	}
+	if c.InitTokenSeconds == 0 {
+		c.InitTokenSeconds = MinInitTokenSeconds
+	}
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
@@ -122,8 +146,19 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: kubernetes.burst must be at least 1")
 	case float32(c.Kubernetes.Burst) < c.Kubernetes.QPS:
 		return fmt.Errorf("config: kubernetes.burst must be at least kubernetes.qps")
+	case c.InitImage == "":
+		return fmt.Errorf("config: initImage is required")
+	case !isHTTPSURL(c.ResolveURL):
+		return fmt.Errorf("config: resolveURL must be an https URL with a host")
+	case c.InitTokenSeconds < MinInitTokenSeconds || c.InitTokenSeconds > MaxInitTokenSeconds:
+		return fmt.Errorf("config: initTokenSeconds must be between %d and %d", MinInitTokenSeconds, MaxInitTokenSeconds)
 	}
 	return nil
+}
+
+func isHTTPSURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme == "https" && u.Host != ""
 }
 
 // Warnings lists conditions the operator should see in the startup log.

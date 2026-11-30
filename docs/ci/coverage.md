@@ -2,7 +2,7 @@
 
 <!-- Generated from test/journeys/catalog.yaml by `make coverage-doc`. Do not edit by hand. -->
 
-Journey checks covered in CI: 22 of 37. `planned` and `not-covered` checks count as not covered. Tier 1 runs unit and chart tests, Tier 2 the kind suite (build tags `e2e` and `integration`) and the policy matrix (`run.sh:<section>`), Tier 3 real Nebari (build tag `journeys`). Platform checks are not journeys and are listed apart.
+Journey checks covered in CI: 24 of 37. `planned` and `not-covered` checks count as not covered. Tier 1 runs unit and chart tests, Tier 2 the kind suite (build tags `e2e` and `integration`) and the policy matrix (`run.sh:<section>`), Tier 3 real Nebari (build tag `journeys`). Platform checks are not journeys and are listed apart.
 
 ## Features
 
@@ -45,8 +45,8 @@ Journey checks covered in CI: 22 of 37. `planned` and `not-covered` checks count
 | J12.2 | F4 | 2 | covered | `TestGuardFailClosed`, `TestGuardVerifiedSinceMoves`, `TestResolveGuard` | - | - |
 | J13.1 | F3 | 2 | covered | `TestInitDeliversFiles` | - | - |
 | J13.2 | F3 | 3 | not-covered | - | data-science-pack and dask-gateway-pack userSecrets integrations are not released | releases of both packs with the userSecrets integration |
-| J14.1 | F8 | 2 | planned | - | A consumer by values only needs the injector | Slice 10 (injector) |
-| J14.2 | F8 | 3 | planned | - | A consumer pack installed by Argo CD on real Nebari needs the injector | Slice 10 (injector) |
+| J14.1 | F8 | 2 | covered | `TestNewConsumerByValuesOnly` | - | - |
+| J14.2 | F8 | 3 | planned | - | Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari | Slice 11 (Task 36) |
 | J15.1 | F9 | 2 | covered | `run.sh:missing ConfigMap (P1)`, `TestMissingConfigMapLeavesClusterWorking` | - | - |
 | J15.2 | F9 | - | not-covered | - | The data-science-pack and dask-gateway-pack golden files live in those repos | never in this repo |
 | J16.1 | F3 | - | not-covered | - | dask-gateway-pack userSecrets integration is not released | a dask-gateway-pack release with the userSecrets integration |
@@ -60,8 +60,8 @@ Journey checks covered in CI: 22 of 37. `planned` and `not-covered` checks count
 | J20.2 | F6 | 2 | covered | `TestDecryptFailedOnKind`, `TestRecordsHoldNoPlaintext` | - | - |
 | J21.1 | F6 | 2 | covered | `TestKEKRotationOnKind`, `TestKEKMissingFailsClosed` | - | - |
 | J21.2 | F6 | 2 | planned | `TestKEKRotationDuringStarts` | KEK rotation while pods start needs injected pods; the e2e tests come with the operations guide | Slice 11 (release and operations) |
-| J22.1 | F8 | 2 | planned | - | The injector does not exist yet | Slice 10 (injector) |
-| J22.2 | F8 | 3 | planned | - | The injector does not exist yet | Slice 10 (injector) |
+| J22.1 | F8 | 2 | covered | `TestInjectorFailureModes` | - | - |
+| J22.2 | F8 | 3 | planned | - | Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari | Slice 11 (Task 36) |
 
 ## Platform checks
 

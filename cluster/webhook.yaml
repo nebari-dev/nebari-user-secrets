@@ -1,0 +1,58 @@
+# The injector (docs/design/user-secrets-spec.md, "The injector"). Two entries
+# that differ only in objectSelector and failurePolicy: labelled pods marked
+# strict are refused while the service is unreachable, other labelled pods start
+# without secrets. No namespaceSelector: policy B already limits labelled pods to
+# registered namespaces. The namespace in the annotation and in both clientConfig
+# entries is substituted by kustomization.yaml from install-config.yaml.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: user-secrets-injector
+  annotations:
+    cert-manager.io/inject-ca-from: us-system/user-secrets-tls
+webhooks:
+  - name: strict.injector.user-secrets.nebari.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    reinvocationPolicy: IfNeeded
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: user-secrets
+        namespace: us-system
+        port: 9443
+        path: /inject
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+    objectSelector:
+      matchLabels:
+        nebari.dev/user-secrets: "true"
+        nebari.dev/user-secrets-failure: strict
+  - name: soft.injector.user-secrets.nebari.dev
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    reinvocationPolicy: IfNeeded
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: user-secrets
+        namespace: us-system
+        port: 9443
+        path: /inject
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+    objectSelector:
+      matchLabels:
+        nebari.dev/user-secrets: "true"
+      matchExpressions:
+        - key: nebari.dev/user-secrets-failure
+          operator: NotIn
+          values: ["strict"]

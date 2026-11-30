@@ -52,6 +52,7 @@ func TestInitMain(t *testing.T) {
 		noCA       bool
 		badURL     bool     // --url is not https://<host> (misconfiguration)
 		noBinDir   bool     // --bin-dir does not exist, so the wrapper copy fails
+		reqWrapper bool     // passes --require-wrapper
 		oldSecret  bool     // dir holds NEBARI_SECRET_OLD from an earlier run
 		args       []string // replaces the fetch arguments when set
 		wantCode   int
@@ -77,6 +78,12 @@ func TestInitMain(t *testing.T) {
 			wantCode: 1, wantStatus: "ok 1", wantFile: true},
 		{name: "soft wrapper copy failure exits 0", status: 200, body: okBody, mode: "soft", noBinDir: true,
 			wantCode: 0, wantStatus: "ok 1", wantFile: true},
+		{name: "soft wrapper copy failure with --require-wrapper exits 1", status: 200, body: okBody, mode: "soft",
+			noBinDir: true, reqWrapper: true, wantCode: 1, wantStatus: "ok 1", wantFile: true},
+		{name: "soft success with --require-wrapper exits 0", status: 200, body: okBody, mode: "soft",
+			reqWrapper: true, wantCode: 0, wantStatus: "ok 1", wantFile: true, wantBin: true},
+		{name: "soft denied with --require-wrapper exits 0", status: 403, body: denied, mode: "soft",
+			reqWrapper: true, wantCode: 0, wantStatus: "error pod_predates_guard http 403", wantBin: true},
 		{name: "soft CA missing clears old secrets", status: 200, body: okBody, mode: "soft", noCA: true,
 			oldSecret: true, wantCode: 0, wantStatus: "error ca_missing ", wantBin: true},
 		{name: "strict CA missing clears old secrets", status: 200, body: okBody, mode: "strict", noCA: true,
@@ -120,6 +127,9 @@ func TestInitMain(t *testing.T) {
 				args = []string{"fetch", "--url", url, "--ca", ca, "--token", token, "--dir", dir, "--bin-dir", binDir}
 				if tt.mode != "" {
 					args = append(args, "--mode", tt.mode)
+				}
+				if tt.reqWrapper {
+					args = append(args, "--require-wrapper")
 				}
 			}
 			cmd := exec.Command(os.Args[0], args...)

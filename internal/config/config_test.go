@@ -18,6 +18,7 @@ keycloak:
 tls:
   certFile: /tls/tls.crt
   keyFile: /tls/tls.key
+initImage: ghcr.io/nebari-dev/nebari-user-secrets:v1
 `
 
 func TestLoadConfig(t *testing.T) {
@@ -41,7 +42,39 @@ func TestLoadConfig(t *testing.T) {
 			if c.Namespace != "nebari-user-secrets" || c.Keycloak.ClientID != "landing" {
 				t.Errorf("unexpected config %+v", c)
 			}
+			if c.InitImage != "ghcr.io/nebari-dev/nebari-user-secrets:v1" {
+				t.Errorf("initImage = %q", c.InitImage)
+			}
+			if c.ResolveURL != "https://user-secrets.nebari-user-secrets.svc:8443/api/v1/resolve" {
+				t.Errorf("resolveURL = %q, want the service's in-cluster resolve URL", c.ResolveURL)
+			}
+			if c.InitTokenSeconds != 600 {
+				t.Errorf("initTokenSeconds = %d, want 600", c.InitTokenSeconds)
+			}
 		}},
+		{name: "injector settings set", doc: validBase + "resolveURL: https://us.example.svc:9000/api/v1/resolve\ninitTokenSeconds: 3600\n",
+			check: func(t *testing.T, c *Config) {
+				if c.ResolveURL != "https://us.example.svc:9000/api/v1/resolve" || c.InitTokenSeconds != 3600 {
+					t.Errorf("resolveURL = %q, initTokenSeconds = %d", c.ResolveURL, c.InitTokenSeconds)
+				}
+			}},
+		{name: "initTokenSeconds at the minimum", doc: validBase + "initTokenSeconds: 600\n", check: func(t *testing.T, c *Config) {
+			if c.InitTokenSeconds != 600 {
+				t.Errorf("initTokenSeconds = %d, want 600", c.InitTokenSeconds)
+			}
+		}},
+		{name: "initTokenSeconds below the minimum", doc: validBase + "initTokenSeconds: 599\n", wantErr: "initTokenSeconds"},
+		{name: "initTokenSeconds at the maximum", doc: validBase + "initTokenSeconds: 86400\n", check: func(t *testing.T, c *Config) {
+			if c.InitTokenSeconds != 86400 {
+				t.Errorf("initTokenSeconds = %d, want 86400", c.InitTokenSeconds)
+			}
+		}},
+		{name: "initTokenSeconds above the maximum", doc: validBase + "initTokenSeconds: 86401\n", wantErr: "initTokenSeconds"},
+		{name: "negative initTokenSeconds", doc: validBase + "initTokenSeconds: -1\n", wantErr: "initTokenSeconds"},
+		{name: "resolveURL over http", doc: validBase + "resolveURL: http://user-secrets.ns.svc:8443/api/v1/resolve\n", wantErr: "resolveURL"},
+		{name: "resolveURL without a host", doc: validBase + "resolveURL: https:///api/v1/resolve\n", wantErr: "resolveURL"},
+		{name: "resolveURL not a URL", doc: validBase + "resolveURL: \"https://user secrets\"\n", wantErr: "resolveURL"},
+		{name: "missing initImage", doc: strings.Replace(validBase, "initImage: ghcr.io/nebari-dev/nebari-user-secrets:v1\n", "", 1), wantErr: "initImage"},
 		{name: "partial limits keep other defaults", doc: validBase + "limits:\n  maxSecrets: 5\n", check: func(t *testing.T, c *Config) {
 			want := service.DefaultLimits()
 			want.MaxSecrets = 5

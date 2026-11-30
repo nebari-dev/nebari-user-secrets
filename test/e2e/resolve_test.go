@@ -291,11 +291,66 @@ func execResolve(t *testing.T, pod, token string) resolveResult {
 // status route.
 func readyForPods(t *testing.T) ([]replica, string) {
 	t.Helper()
+	want := chartReplicas(t)
 	reps := guardReplicas(t)
+	checkReplicasReady(t, want)
 	tok := userToken(t, "alice", clientID)
 	waitGuard(t, reps, tok, stateVerified, baselineTimeout)
 	waitPastVerifiedSince(t)
 	return reps, tok
+}
+
+// chartReplicas returns the release's replica count (chart default or
+// override) and fails when the Deployment does not ask for it, as after an
+// aborted run that left the service scaled to zero.
+func chartReplicas(t *testing.T) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out, err := run(ctx, "helm", "get", "values", releaseName, "--namespace", serviceNS, "--all", "-o", "json")
+	if err != nil {
+		t.Fatalf("helm get values --all: %v\n%s", err, out)
+	}
+	var vals struct {
+		Replicas *int `json:"replicas"`
+	}
+	if err := json.Unmarshal([]byte(out), &vals); err != nil || vals.Replicas == nil || *vals.Replicas < 1 {
+		t.Fatalf("release values have no replica count of at least 1 (%v)", err)
+	}
+	dep, err := kube(t).AppsV1().Deployments(serviceNS).Get(ctx, releaseName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("deployment %s: %v", releaseName, err)
+	}
+	if dep.Spec.Replicas == nil || int(*dep.Spec.Replicas) != *vals.Replicas {
+		t.Fatalf("deployment %s asks for %v replicas, the chart for %d: an earlier run was aborted while "+
+			"it was scaled; scale it back (kubectl -n %s scale deployment/%s --replicas=%d) or rerun make e2e-up",
+			releaseName, ptr.Deref(dep.Spec.Replicas, -1), *vals.Replicas, serviceNS, releaseName, *vals.Replicas)
+	}
+	return *vals.Replicas
+}
+
+// checkReplicasReady requires want service pods Running and Ready.
+func checkReplicasReady(t *testing.T, want int) {
+	t.Helper()
+	pods, err := kube(t).CoreV1().Pods(serviceNS).List(context.Background(),
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=" + releaseName})
+	if err != nil {
+		t.Fatalf("service pods: %v", err)
+	}
+	ready := 0
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				ready++
+			}
+		}
+	}
+	if ready != want {
+		t.Fatalf("%d service pods Running and Ready, want the chart's %d", ready, want)
+	}
 }
 
 // waitPastVerifiedSince sleeps until the stored verifiedSince is more than a
@@ -411,10 +466,18 @@ func checkError(t *testing.T, r resolveResult, status int, code string) {
 // TestResolveFromLabelledPod (journeys 8b and 17): a labelled pod created by
 // the registered creator gets exactly its user's test-consumer secrets, none
 // bound only to another app, and the management API then shows the delivery.
+//
+// The delivery status write is limited to once a minute per (owner, app) per
+// replica, in replica memory (docs/architecture/contracts.md, "Status
+// record"), and freshUser cannot reset that memory. So this test uses carol,
+// whom no other e2e test resolves for: a resolve for the same user and app by
+// an earlier test less than a minute before would leave no status to find. A
+// targeted rerun of this test within a minute of a previous run of it can
+// still fail for the same reason.
 func TestResolveFromLabelledPod(t *testing.T) {
 	readyForPods(t)
 	api := mgmtClient(t)
-	tok, sub := freshUser(t, "alice")
+	tok, sub := freshUser(t, "carol")
 	alpha := newSecret("alpha_key", bind(consumerApp, "ALPHA"))
 	both := newSecret("both_key", bind(consumerApp, "BETA"), bind(otherApp, "BETA_NB"))
 	nbOnly := newSecret("nb_key", bind(otherApp, "NB_ONLY"))
@@ -451,9 +514,11 @@ func TestResolveFromLabelledPod(t *testing.T) {
 }
 
 // TestCrossUserIsolation (journey 7, service half; journey 8c): user B's pod
-// gets B's secrets and none of A's; a pod with the projected token but
-// without the label is refused not_annotated; a management (Keycloak-style)
-// token is not a pod token.
+// gets B's secrets and none of A's, both from its own resolve call and as the
+// files and env vars the injector's init container delivers to a pod that
+// carries only the ServiceAccount, the label and the annotations; a pod with
+// the projected token but without the label is refused not_annotated; a
+// management (Keycloak-style) token is not a pod token.
 func TestCrossUserIsolation(t *testing.T) {
 	readyForPods(t)
 	api := mgmtClient(t)
@@ -468,6 +533,24 @@ func TestCrossUserIsolation(t *testing.T) {
 	t.Run("B's pod gets only B's secrets", func(t *testing.T) {
 		_, r := resolveOnce(t, creatorKube(t), consumerPod(subB, consumerApp, true, modeOnce))
 		checkSecrets(t, r, wantDelivered(bShared), aShared, aOnly)
+	})
+
+	t.Run("B's injected pod gets only B's files and env", func(t *testing.T) {
+		r := runContractPod(t, creatorKube(t), contractPod(contract{sub: subB, exportEnv: true}))
+		fsGroup := checkInjected(t, r.created, false, true)
+		checkFiles(t, r, fsGroup, true, wantFiles(bShared))
+		for _, a := range []testSecret{aShared, aOnly} {
+			for name, f := range r.report.files {
+				if strings.HasSuffix(f, ":"+sha(a.value)) {
+					t.Errorf("file %s holds the value of A's %s", name, a.name)
+				}
+			}
+			for name, h := range r.report.env {
+				if h == sha(a.value) {
+					t.Errorf("env %s holds the value of A's %s", name, a.name)
+				}
+			}
+		}
 	})
 
 	// One unlabelled pod with the projected token serves both refusals.
@@ -672,6 +755,53 @@ func serviceLogs(t *testing.T, since time.Time) []string {
 	return lines
 }
 
+// initReads waits until the injected init container of pod has finished its
+// resolve (its .status is written and, on "ok", its secret_read lines for sub
+// are in the service log) and returns the secret_read count per secret name,
+// counted as TestResolveDeniedAudit counts them.
+func initReads(t *testing.T, since time.Time, pod, sub string, names []string) map[string]int {
+	t.Helper()
+	var status string
+	deadline := time.Now().Add(time.Minute)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		out, err := run(ctx, "kubectl", "-n", consumerNS, "exec", pod, "-c", "curl", "--", "cat", filesDir+"/.status")
+		cancel()
+		if err == nil && strings.TrimSpace(out) != "" {
+			status = strings.TrimSpace(out)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no %s/.status in %s: the injector's init container did not run (%v)", filesDir, pod, err)
+		}
+		time.Sleep(time.Second)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for {
+		counts := map[string]int{}
+		for _, l := range serviceLogs(t, since) {
+			var a auditLine
+			if json.Unmarshal([]byte(l), &a) == nil && a.Audit && a.Event == "secret_read" && a.ReaderSub == sub {
+				counts[a.Secret]++
+			}
+		}
+		done := true
+		if strings.HasPrefix(status, "ok ") {
+			for _, n := range names {
+				done = done && counts[n] > 0
+			}
+		}
+		if done {
+			t.Logf("init container: .status %q, secret_read lines %v", status, counts)
+			return counts
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("init container .status %q but its secret_read lines are missing: %v", status, counts)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // TestResolveDeniedAudit (journey 11): one secret_read line per returned
 // secret with every field, one resolve_denied line with the reason for a
 // refused call, and no value or token in any service log line.
@@ -695,6 +825,9 @@ func TestResolveDeniedAudit(t *testing.T) {
 	if err != nil || strings.Count(podTok, ".") != 2 {
 		t.Fatalf("read the pod's projected token: %v", err)
 	}
+	// The injector's init container resolved before the pod started; count
+	// its secret_read lines so only the test's own call is asserted below.
+	base := initReads(t, start, ok.Name, sub, []string{one.name, two.name})
 	checkSecrets(t, execResolve(t, ok.Name, ""), wantDelivered(one, two))
 	denied, r := resolveOnce(t, kube(t), consumerPod("", "", false, modeOnce))
 	checkError(t, r, http.StatusForbidden, "not_annotated")
@@ -752,7 +885,7 @@ func TestResolveDeniedAudit(t *testing.T) {
 		}
 		complete := len(gotDenied) > 0
 		for name := range wantRead {
-			complete = complete && len(gotRead[name]) > 0
+			complete = complete && len(gotRead[name]) > base[name]
 		}
 		if !complete && time.Now().Before(deadline) {
 			time.Sleep(time.Second)
@@ -763,8 +896,10 @@ func TestResolveDeniedAudit(t *testing.T) {
 				slices.Sorted(maps.Keys(wantRead)))
 		}
 		for name, want := range wantRead {
-			if len(gotRead[name]) != 1 || gotRead[name][0] != want {
-				t.Errorf("secret_read for %s: %+v, want exactly one %+v", name, gotRead[name], want)
+			differs := func(a auditLine) bool { return a != want }
+			if len(gotRead[name]) != base[name]+1 || slices.ContainsFunc(gotRead[name], differs) {
+				t.Errorf("secret_read for %s: %+v, want exactly one more than the init container's %d, each %+v",
+					name, gotRead[name], base[name], want)
 			}
 		}
 		if len(gotDenied) != 1 || gotDenied[0] != wantDenied {

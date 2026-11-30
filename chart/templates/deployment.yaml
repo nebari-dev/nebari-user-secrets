@@ -43,11 +43,19 @@ spec:
             # Verifies an https keycloak.jwksURL against the cluster CA bundle.
             - name: SSL_CERT_FILE
               value: /etc/nebari/trust/ca-certificates.crt
+            {{- with .Values.goMemLimit }}
+            # Soft heap limit below the container memory limit, so the GC
+            # works harder before the kernel OOM-kills the container.
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
           ports:
             - name: resolve
               containerPort: 8443
             - name: management
               containerPort: 8444
+            - name: injector
+              containerPort: 9443
             - name: health
               containerPort: 8080
           livenessProbe:

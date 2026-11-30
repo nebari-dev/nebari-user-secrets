@@ -67,8 +67,8 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J12.1 | F4 | Guard fail-closed table and on kind | 1 and 2 | covered |
 | J13.1 | F3 | Byte-for-byte values in a test-consumer pod | 2 | covered |
 | J13.2 | F3 | Byte-for-byte in notebook and Dask pods | 3 | not-covered: pack integrations not released |
-| J14.1 | F8 | New consumer by values only, on kind | 2 | planned: Slice 10 |
-| J14.2 | F8 | New consumer pack installed by Argo CD on real Nebari resolves its secrets | 3 | planned: Slice 10 |
+| J14.1 | F8 | New consumer by values only, on kind | 2 | covered |
+| J14.2 | F8 | New consumer pack installed by Argo CD on real Nebari resolves its secrets | 3 | planned: Slice 11 (Task 36) |
 | J15.1 | F9 | Missing ConfigMap and unannotated pods, policy matrix | 2 (policy matrix) | covered |
 | J15.2 | F9 | dsp and dask-gateway-pack golden files | - | not-covered: lives in those repos |
 | J16.1 | F3 | Dask keeps scaling after the session ends | - | not-covered: dask-gateway-pack integration not released |
@@ -79,8 +79,8 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J19.1 | F10 | Chart has no route; NetworkPolicy enforced by Calico | 1 and 2 | covered |
 | J20.1 | F6 | Records hold no plaintext; swapped keys fail with `decrypt_failed` | 1 and 2 | covered |
 | J21.1 | F6 | KEK rotation under load; missing KEK fails closed | 2 | covered |
-| J22.1 | F8 | Injector and failure modes on kind | 2 | planned: Slice 10 |
-| J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 10 |
+| J22.1 | F8 | Injector and failure modes on kind | 2 | covered |
+| J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 11 (Task 36) |
 | P3.1 | F4, F11 | Platform check: the chart converges through Argo CD on real NIC, with its certificate issued by `nebari-ca-issuer` and trusted through the bundle | 3 | covered |
 
 `P3.1` is a platform check, not a journey, and the catalog labels it so; a green Tier 3 with only `P3.1` and `J1.3` covered is reported as such, never as "journeys pass". "Covered" for J7.1, J9.1, J11.1, J12.1, J17.1, J20.1 and J21.1 means the e2e tests that exist on the Slice 6 branch; the catalog names each test function.
@@ -1227,6 +1227,24 @@ Task reviews: Task 29 approved (5 Minor parked). Task 30 approved after fix roun
 - [ ] **Step 1: Write** `TestNewConsumerByValuesOnly` (journey 14: install with `values-consumer.yaml`; a `busybox` pod with only SA, label, annotations and `export-env` created by `tc-creator` prints the expected file and env var; assert `git diff --exit-code -- internal cmd cluster` is empty in CI); `TestInjectorFailureModes` (journey 22: scale the Deployment to 0; a soft pod starts with no `/var/run/nebari/secrets`; a strict pod create is refused; an unlabelled pod starts; scale back); `TestCrossUserIsolation` extended to injected pods.
 - [ ] **Step 2: Run** e2e: PASS. Write the consumer contract (ten rules, from the spec) and the injector entries into `docs/architecture/contracts.md`; update `cluster/REVIEW.md` (the webhook YAML now ships).
 
+**Evidence (2026-11-30, Go 1.26.11 toolchain, kind us-e2e created fresh on kindest/node:v1.34.3, Calico v3.32.3, Keycloak 26.8.1, NIC templates at `de81b11`):**
+```
+$ GOTOOLCHAIN=go1.26.11 go test ./... -race -cover -count=1 -> every package ok; internal/inject 99.1%, internal/httpapi 94.8%
+$ GOTOOLCHAIN=go1.26.11 make lint        -> 0 issues
+$ make policy-test                       -> RESULT: 42 passed, 0 failed (v1.30.13, v1.32.11, v1.34.3); transcripts refreshed
+$ make e2e-down && make e2e-up && make e2e-test -> 18/18 top-level PASS (255.1 s)
+$ go test -tags e2e ./test/e2e/... -run 'TestNewConsumerByValuesOnly|TestInjectorFailureModes|TestCrossUserIsolation' -v -count=1
+  -> --- PASS: TestNewConsumerByValuesOnly (5.8 s), TestInjectorFailureModes (24.7 s), TestCrossUserIsolation (13.2 s)
+Reinvocation on kind (server dry-run, strict pods): 63 containers -> /inject 200 then 200 (reinvocation, no patch);
+  64 containers -> one 503 on the first call (the bounds count the injector's own additions).
+Headroom (one replica, 256Mi limit, GOMEMLIMIT 230MiB): 3 rounds of 16 concurrent 2.57 MB pods (63 containers x 20 env
+  x 2000 B) -> 48/48 injected, cgroup memory.peak 149.8 MiB, oom 0, restarts 0.
+```
+With the host's Go 1.27.4 the `internal/httpapi` tests fail on purpose: Go 1.27 enables `GOEXPERIMENT=jsonv2` by default and `jsonv2_guard_test.go` refuses to pass until the quantity walker's key folding is checked against the v2-backed decoder. The image (`golang:1.26`) and CI (setup-go from `go.mod`) build with 1.26.
+Journeys: 14 covered on kind (J14.1 `TestNewConsumerByValuesOnly`; J14.2 moved to Slice 11 Task 36); 22 covered on kind (J22.1 `TestInjectorFailureModes`; J22.2 Slice 11 Task 36); 7 extended to injected pods (`TestCrossUserIsolation`); 6 export-env half in `TestMutate`. Coverage doc: 24 of 37 journey checks.
+Found during the slice: the webhook patch built by `jsonpatch.CreatePatch` let one crafted 3 MiB pod allocate 343 MiB (fixed: patch ops emitted directly at exact paths, whole-review element bound, per-quantity length, count and exponent-form bounds, 400 for non-JSON bodies, chart `goMemLimit` and optional `webhookSources`); a short negative-exponent quantity (`1e-49999999`) took 11 s in `resource.ParseQuantity` (fixed: at most 2 exponent digits); on a real API server every injected pod is reinvoked, so a pod at a shape bound was patched on the first call and refused on the reinvocation (fixed: bounds are evaluated on the post-injection shape, with element and quantity headroom; user decision 2026-11-30). Every documented memory and time bound in `docs/architecture/contracts.md` and `cluster/REVIEW.md` is measured, with at least 15% margin.
+Task reviews: Task 32 approved after fix round 1 (token and trust mounts only in the init container). Task 33 approved after fix rounds 1-4 (no reinvocation patch, 503 on overload or oversize, 16-place request limit). Task 34 approved after fix round 1 (CI dirty-tree subtest never skips). Fresh-eyes over the slice: 1 Critical fixed over 4 fix rounds (memory and CPU bounds on the webhook), 1 Important fixed (spec records the :9443 503 trade-off); Minors fixed or parked for the final review.
+
 **Checkpoint (controller, after the last task; implementers ignore):** run validation, paste evidence, open PR(s), STOP for go-ahead.
 
 ---
@@ -1258,6 +1276,7 @@ Task reviews: Task 29 approved (5 Minor parked). Task 30 approved after fix roun
 
 - [ ] **Step 1: Write** `docs/operations.md`: install order (chart, then `cluster/` at `[Warn, Audit]`, then `[Deny]`), backing up `user-secrets-kek` apart from the records, `rotate-kek` / `retire-kek` / `rotate-dek` as Jobs (the fixture is the example), the `503 kek_unavailable` recovery (restore the Secret; never delete records), guard override and its meaning, removal order.
 - [ ] **Step 2: Write** `TestKEKRotationDuringStarts` (journey 21 end to end: while 5 injected pods start one after another, run the Job; all 5 get `.status ok`; every record names the new id; `retire-kek` Job succeeds) and `TestKEKMissingFailsClosedE2E` (delete the Secret, restart the Deployment; management and resolve return `503 kek_unavailable`; no new `user-secrets-kek` appears).
+- [ ] **Step 2b: Tier 3 journeys** in `test/journeys/nebari_test.go` (`//go:build journeys`), run by `journeys.yml` against the Nebari it deploys, where `test-consumer` is registered through the chart values Argo CD installs: `TestRotationOnNebari` (J10.1: rotate a secret; a contract-only `test-consumer` pod started afterwards reads the new value; after delete a new pod has no such file), `TestConsumerOnNebari` (J14.2: a pod with only SA, label and annotations created by the registered creator gets exactly the user's `test-consumer` secrets as files), `TestInjectorOnNebari` (J22.2: that pod's injected spec passes Pod Security `restricted` in its namespace alongside NIC's other mutating webhooks, and a reinvocation returns no patch). Flip J10.1, J14.2 and J22.2 to `covered` in the catalog only after a Tier 3 run on a NIC that contains #787 passes them; regenerate `docs/ci/coverage.md`.
 - [ ] **Step 3: Run** e2e: PASS. Update README status and `docs/architecture/contracts.md`.
 
 **Checkpoint (controller, after the last task; implementers ignore):** run validation, paste evidence, open PR(s), STOP for go-ahead.

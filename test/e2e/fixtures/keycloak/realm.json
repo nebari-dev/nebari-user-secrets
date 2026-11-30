@@ -38,6 +38,15 @@
       "firstName": "Bob",
       "lastName": "E2e",
       "credentials": [{ "type": "password", "value": "bob-e2e-password", "temporary": false }]
+    },
+    {
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@example.com",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "E2e",
+      "credentials": [{ "type": "password", "value": "carol-e2e-password", "temporary": false }]
     }
   ]
 }

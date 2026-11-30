@@ -3,6 +3,14 @@
 image: ghcr.io/nebari-dev/nebari-user-secrets:dev
 initImage: ""
 
+# The resolve URL the injected init container calls. Empty means the service's
+# in-cluster URL, https://user-secrets.<release namespace>.svc:8443/api/v1/resolve.
+resolveURL: ""
+
+# Lifetime in seconds of the projected token the injector mounts into the init
+# container; 600 (the API server's minimum) to 86400.
+initTokenSeconds: 600
+
 # Two replicas behind a PodDisruptionBudget (minAvailable 1).
 replicas: 2
 
@@ -50,6 +58,30 @@ kubernetes:
 # Optional overrides of the built-in limits (0 or unset keeps the default):
 # MaxSecrets (50), MaxValueBytes (32768), MaxRecordBytes (524288).
 limits: {}
+
+# Sources admitted to the injector port (9443): a list of NetworkPolicy peers
+# (ipBlock, namespaceSelector, podSelector), rendered as the 9443 rule's from.
+# Empty (the default) admits any source, because the API server's source
+# address depends on the cluster. Where the control plane's addresses are
+# known, list them here, for example
+#   webhookSources:
+#     - ipBlock:
+#         cidr: 10.0.0.0/24
+# so other pods cannot reach 9443 and hold its request slots. Some CNIs (for
+# example Cilium in its default mode) do not match API-server traffic from node
+# addresses against an ipBlock, so the API server could no longer reach the
+# injector: strict pods would be refused and soft pods would start without
+# secrets. After setting this, create a labelled pod and confirm it is still
+# injected.
+webhookSources: []
+
+# GOMEMLIMIT of the service container: a soft heap limit that makes the Go GC
+# work harder before the container reaches its memory limit. Keep it below
+# resources.limits.memory (256Mi by default). Empty sets no GOMEMLIMIT, which
+# removes the memory bound the injector's documented limits rely on: with all
+# webhook request slots busy, the service can then exceed the container limit
+# and be OOM-killed.
+goMemLimit: 230MiB
 
 resources:
   requests:

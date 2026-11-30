@@ -118,8 +118,16 @@ install_keycloak() {
   # cert-manager's webhook can refuse the Certificate for a few seconds after
   # install, as trust-manager's does in install_nic_ca, so retry.
   wait_for "cert-manager webhook to admit the Keycloak manifests" 120 kubectl apply -f "$TMP/keycloak.yaml"
-  kubectl -n "$KEYCLOAK_NS" create configmap keycloak-realm --from-file=nebari.json="$FIXTURES/keycloak/realm.json" \
-    --dry-run=client -o yaml | kubectl apply -f -
+  # Keycloak imports the realm only at start (start-dev keeps its database in
+  # the container), so a changed realm.json on an existing cluster restarts it.
+  local realm_out
+  realm_out=$(kubectl -n "$KEYCLOAK_NS" create configmap keycloak-realm \
+    --from-file=nebari.json="$FIXTURES/keycloak/realm.json" --dry-run=client -o yaml | kubectl apply -f -)
+  echo "$realm_out"
+  if [[ "$realm_out" == *configured* ]]; then
+    log "realm.json changed; restarting Keycloak to import it"
+    kubectl -n "$KEYCLOAK_NS" rollout restart deployment/keycloak
+  fi
   kubectl -n "$KEYCLOAK_NS" wait --for=condition=Ready certificate/keycloak-tls --timeout=180s
   kubectl -n "$KEYCLOAK_NS" rollout status deployment/keycloak --timeout=300s
   kubectl -n "$KEYCLOAK_NS" wait --for=condition=Ready pod/kc-client --timeout=180s
