@@ -1240,11 +1240,23 @@ func TestWebhookReviewMemory(t *testing.T) {
 			if alloc > limit {
 				t.Errorf("one review allocated %.1f MiB, want under %d MiB", float64(alloc)/(1<<20), limit>>20)
 			}
-			if tt.maxTime > 0 && took > tt.maxTime {
-				t.Errorf("one review took %v, want under %v", took, tt.maxTime)
+			if maxTook := timeLimit(tt.maxTime); tt.maxTime > 0 && took > maxTook {
+				t.Errorf("one review took %v, want under %v", took, maxTook)
 			}
 		})
 	}
+}
+
+// timeLimit is a wall-time limit d for a plain test binary, and 5 d when the
+// race detector or coverage instruments it: both slow the byte-scanning loops
+// several fold (a 2.8 MiB refusal takes about 40 ms plain and about 1 s with
+// -race -cover, as CI runs it). The regressions these limits catch, such as
+// a quadratic quantity parse, take 10 s or more, so they fail either way.
+func timeLimit(d time.Duration) time.Duration {
+	if raceEnabled || testing.CoverMode() != "" {
+		return 5 * d
+	}
+	return d
 }
 
 // fieldsV1 builds managedFields-style field sets for a JSON value: an object's
@@ -1420,8 +1432,8 @@ request:
 			if !strings.Contains(logs.String(), `"stage":"invalid"`) {
 				t.Errorf("want an invalid-stage log line, got %.300s", logs.String())
 			}
-			if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 16<<20 || took > time.Second {
-				t.Errorf("allocated %.1f MiB in %v, want under 16 MiB and 1 s", float64(alloc)/(1<<20), took)
+			if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 16<<20 || took > timeLimit(time.Second) {
+				t.Errorf("allocated %.1f MiB in %v, want under 16 MiB and %v", float64(alloc)/(1<<20), took, timeLimit(time.Second))
 			}
 		})
 	}
