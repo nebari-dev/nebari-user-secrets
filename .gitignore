@@ -13,3 +13,10 @@ test/e2e/.tmp/
 
 # local run logs
 /.tmp/
+
+# go test -json output the workflows tee into the repository root
+# (.github/workflows/ci.yml, journeys.yml)
+/unit.json
+/e2e.json
+/integration.json
+/journeys.json
