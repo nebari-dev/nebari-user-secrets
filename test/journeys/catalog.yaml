@@ -162,10 +162,8 @@ journeys:
     checks:
       - id: J10.1
         tier: 3
-        status: planned
+        status: covered
         tests: [TestRotationOnNebari]
-        reason: The journey test exists (rotate, then a new contract pod reads the new value; delete removes the file) but has not yet passed on a real Nebari
-        until: "a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787"
   - id: J11
     feature: F7
     checks:
@@ -209,10 +207,8 @@ journeys:
         tests: [TestNewConsumerByValuesOnly]
       - id: J14.2
         tier: 3
-        status: planned
+        status: covered
         tests: [TestConsumerOnNebari]
-        reason: The journey test exists (a contract-only test-consumer pod from the creator registered in the chart values Argo CD installs gets exactly the user's test-consumer files) but has not yet passed on a real Nebari
-        until: "a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787"
   - id: J15
     feature: F9
     checks:
@@ -297,10 +293,8 @@ journeys:
         tests: [TestInjectorFailureModes]
       - id: J22.2
         tier: 3
-        status: planned
+        status: covered
         tests: [TestInjectorOnNebari]
-        reason: The journey test exists (the injected contract pod passes Pod Security restricted alongside NIC's other mutating webhooks, and a reinvocation gets no patch) but has not yet passed on a real Nebari
-        until: "a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787"
 
 platform_checks:
   - id: P3.1
