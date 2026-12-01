@@ -1,0 +1,128 @@
+name: Release
+
+# On a v* tag: goreleaser (.goreleaser.yml) builds both binaries for
+# linux/amd64 and linux/arm64, pushes the multi-arch image
+# ghcr.io/nebari-dev/nebari-user-secrets:<tag> and creates the GitHub release with
+# the binaries, checksums, the chart package and the cluster/ tarball attached.
+# The chart is then pushed as an OCI artifact to
+# oci://ghcr.io/nebari-dev/charts (chart user-secrets, version <tag> without the v).
+# Shaped like nebari-dev/nebari-operator's release workflow; it reads no secret
+# other than the workflow's own GITHUB_TOKEN. Publishing waits on the tests job,
+# which runs ci.yml's tier1 commands (lint, unit and chart tests). The heavier
+# tiers (ci.yml tier2, journeys.yml) run on the same tag push but do not gate the
+# release; tag only a commit whose CI is green.
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  REGISTRY: ghcr.io
+  CHART_REPOSITORY: oci://ghcr.io/nebari-dev/charts
+
+jobs:
+  tests:
+    name: Run tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Load pins
+        # Versions come from ci/pins.env, the only place they are written.
+        run: grep -v '^#' ci/pins.env | grep . >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Run linter
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: ${{ env.GOLANGCI_LINT_VERSION }}
+          # Build with setup-go's toolchain, as ci.yml's tier1 does.
+          install-mode: goinstall
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Unit and chart tests
+        # Same command as ci.yml tier1 (test/chart is part of ./...).
+        run: go test ./... -race -cover
+
+  release:
+    name: Release binaries, image and chart
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Load pins
+        # Versions come from ci/pins.env, the only place they are written.
+        run: grep -v '^#' ci/pins.env | grep . >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Set up QEMU for multi-arch builds
+        uses: docker/setup-qemu-action@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Without it goreleaser takes the first tag pointing at HEAD, and git
+          # sorts v0.1.0-rc.1 above v0.1.0, so a final tag on an RC's commit
+          # would release the RC again.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
+
+      - name: Push the chart as an OCI artifact
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "$GITHUB_TOKEN" | helm registry login "$REGISTRY" --username "$GITHUB_ACTOR" --password-stdin
+          helm push "dist/user-secrets-${version}.tgz" "$CHART_REPOSITORY"

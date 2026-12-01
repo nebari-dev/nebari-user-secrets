@@ -2,7 +2,7 @@
 
 <!-- Generated from test/journeys/catalog.yaml by `make coverage-doc`. Do not edit by hand. -->
 
-Journey checks covered in CI: 24 of 37. `planned` and `not-covered` checks count as not covered. Tier 1 runs unit and chart tests, Tier 2 the kind suite (build tags `e2e` and `integration`) and the policy matrix (`run.sh:<section>`), Tier 3 real Nebari (build tag `journeys`). Platform checks are not journeys and are listed apart.
+Journey checks covered in CI: 25 of 37. `planned` and `not-covered` checks count as not covered. Tier 1 runs unit and chart tests, Tier 2 the kind suite (build tags `e2e` and `integration`) and the policy matrix (`run.sh:<section>`), Tier 3 real Nebari (build tag `journeys`). Platform checks are not journeys and are listed apart.
 
 ## Features
 
@@ -38,7 +38,7 @@ Journey checks covered in CI: 24 of 37. `planned` and `not-covered` checks count
 | J7.3 | F4 | - | not-covered | - | The DaskCluster admission policy lives in dask-gateway-pack and is tested there | never in this repo |
 | J8.1 | F4 | 1 | covered | `TestPodVerifier`, `TestResolveFiltersByApp`, `TestResolveHandler`, `TestVerify`, `TestRoutes` | - | - |
 | J9.1 | F11 | 2 | covered | `TestDurabilityAcrossRestart`, `TestDurabilityThroughResolve` | - | - |
-| J10.1 | F1 | 3 | planned | - | The init container delivers since Slice 9; the rotation journey (rotate, then a new pod gets the new value; delete removes it) is Task 36 | Slice 11 (Task 36) |
+| J10.1 | F1 | 3 | planned | `TestRotationOnNebari` | The journey test exists (rotate, then a new contract pod reads the new value; delete removes the file) but has not yet passed on a real Nebari | a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787 |
 | J11.1 | F7 | 1 | covered | `TestAuditLines`, `TestAuditNeverLogsSecrets`, `TestResolveHandler` | - | - |
 | J11.2 | F7 | 2 | covered | `TestResolveDeniedAudit` | - | - |
 | J12.1 | F4 | 1 | covered | `TestCompare`, `TestGuard` | - | - |
@@ -46,7 +46,7 @@ Journey checks covered in CI: 24 of 37. `planned` and `not-covered` checks count
 | J13.1 | F3 | 2 | covered | `TestInitDeliversFiles` | - | - |
 | J13.2 | F3 | 3 | not-covered | - | data-science-pack and dask-gateway-pack userSecrets integrations are not released | releases of both packs with the userSecrets integration |
 | J14.1 | F8 | 2 | covered | `TestNewConsumerByValuesOnly` | - | - |
-| J14.2 | F8 | 3 | planned | - | Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari | Slice 11 (Task 36) |
+| J14.2 | F8 | 3 | planned | `TestConsumerOnNebari` | The journey test exists (a contract-only test-consumer pod from the creator registered in the chart values Argo CD installs gets exactly the user's test-consumer files) but has not yet passed on a real Nebari | a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787 |
 | J15.1 | F9 | 2 | covered | `run.sh:missing ConfigMap (P1)`, `TestMissingConfigMapLeavesClusterWorking` | - | - |
 | J15.2 | F9 | - | not-covered | - | The data-science-pack and dask-gateway-pack golden files live in those repos | never in this repo |
 | J16.1 | F3 | - | not-covered | - | dask-gateway-pack userSecrets integration is not released | a dask-gateway-pack release with the userSecrets integration |
@@ -59,9 +59,9 @@ Journey checks covered in CI: 24 of 37. `planned` and `not-covered` checks count
 | J20.1 | F6 | 1 | covered | `TestSealedBoundToOwnerAndName`, `TestWrappedKeyBoundToOwner`, `TestSealOpenRoundTrip` | - | - |
 | J20.2 | F6 | 2 | covered | `TestDecryptFailedOnKind`, `TestRecordsHoldNoPlaintext` | - | - |
 | J21.1 | F6 | 2 | covered | `TestKEKRotationOnKind`, `TestKEKMissingFailsClosed` | - | - |
-| J21.2 | F6 | 2 | planned | `TestKEKRotationDuringStarts` | KEK rotation while pods start needs injected pods; the e2e tests come with the operations guide | Slice 11 (release and operations) |
+| J21.2 | F6 | 2 | covered | `TestKEKRotationDuringStarts`, `TestKEKMissingFailsClosedE2E` | - | - |
 | J22.1 | F8 | 2 | covered | `TestInjectorFailureModes` | - | - |
-| J22.2 | F8 | 3 | planned | - | Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari | Slice 11 (Task 36) |
+| J22.2 | F8 | 3 | planned | `TestInjectorOnNebari` | The journey test exists (the injected contract pod passes Pod Security restricted alongside NIC's other mutating webhooks, and a reinvocation gets no patch) but has not yet passed on a real Nebari | a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787 |
 
 ## Platform checks
 

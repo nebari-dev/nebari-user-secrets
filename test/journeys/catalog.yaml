@@ -163,8 +163,9 @@ journeys:
       - id: J10.1
         tier: 3
         status: planned
-        reason: The init container delivers since Slice 9; the rotation journey (rotate, then a new pod gets the new value; delete removes it) is Task 36
-        until: Slice 11 (Task 36)
+        tests: [TestRotationOnNebari]
+        reason: The journey test exists (rotate, then a new contract pod reads the new value; delete removes the file) but has not yet passed on a real Nebari
+        until: "a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787"
   - id: J11
     feature: F7
     checks:
@@ -209,8 +210,9 @@ journeys:
       - id: J14.2
         tier: 3
         status: planned
-        reason: Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari
-        until: Slice 11 (Task 36)
+        tests: [TestConsumerOnNebari]
+        reason: The journey test exists (a contract-only test-consumer pod from the creator registered in the chart values Argo CD installs gets exactly the user's test-consumer files) but has not yet passed on a real Nebari
+        until: "a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787"
   - id: J15
     feature: F9
     checks:
@@ -284,10 +286,8 @@ journeys:
         tests: [TestKEKRotationOnKind, TestKEKMissingFailsClosed]
       - id: J21.2
         tier: 2
-        status: planned
-        tests: [TestKEKRotationDuringStarts]
-        reason: KEK rotation while pods start needs injected pods; the e2e tests come with the operations guide
-        until: Slice 11 (release and operations)
+        status: covered
+        tests: [TestKEKRotationDuringStarts, TestKEKMissingFailsClosedE2E]
   - id: J22
     feature: F8
     checks:
@@ -298,8 +298,9 @@ journeys:
       - id: J22.2
         tier: 3
         status: planned
-        reason: Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari
-        until: Slice 11 (Task 36)
+        tests: [TestInjectorOnNebari]
+        reason: The journey test exists (the injected contract pod passes Pod Security restricted alongside NIC's other mutating webhooks, and a reinvocation gets no patch) but has not yet passed on a real Nebari
+        until: "a workflow_dispatch run of journeys.yml on feat/us-11-release passes it on NIC v0.19.0, which contains nebari-infrastructure-core#787"
 
 platform_checks:
   - id: P3.1

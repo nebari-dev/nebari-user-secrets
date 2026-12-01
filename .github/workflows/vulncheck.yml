@@ -1,0 +1,31 @@
+name: Vulncheck
+
+# govulncheck over the module's call graph on every pull request. The scan runs
+# against the Go version setup-go resolves from go.mod, so a vulnerable standard
+# library fails it too. It reads no secret.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load pins
+        # Versions come from ci/pins.env, the only place they are written.
+        run: grep -v '^#' ci/pins.env | grep . >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install govulncheck
+        run: go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+      - name: govulncheck
+        run: govulncheck ./...

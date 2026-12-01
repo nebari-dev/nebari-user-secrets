@@ -1,0 +1,14 @@
+# Image built by goreleaser (dockers_v2 in .goreleaser.yml). goreleaser has
+# already cross-compiled the binaries; its build context holds them under
+# <os>/<arch>/, which TARGETPLATFORM names. The Dockerfile at the repository
+# root builds from source for make e2e-up and the Tier 2 and 3 CI; this one
+# only packages. Both yield the same layout: distroless static nonroot with
+# /user-secrets and /user-secrets-init, ENTRYPOINT /user-secrets.
+FROM gcr.io/distroless/static:nonroot
+ARG TARGETPLATFORM
+WORKDIR /
+COPY ${TARGETPLATFORM}/user-secrets /user-secrets
+COPY ${TARGETPLATFORM}/user-secrets-init /user-secrets-init
+USER 65532:65532
+
+ENTRYPOINT ["/user-secrets"]
