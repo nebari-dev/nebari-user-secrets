@@ -1,0 +1,125 @@
+# GoReleaser configuration for nebari-user-secrets, shaped like
+# nebari-dev/nebari-operator's .goreleaser.yml. The version is pinned by
+# GORELEASER_VERSION in ci/pins.env. Keys checked against goreleaser v2.20.3
+# (pkg/config/config.go at that tag).
+# Documentation: https://goreleaser.com
+
+version: 2
+
+builds:
+  - id: user-secrets
+    main: ./cmd/user-secrets
+    binary: user-secrets
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+    flags:
+      - -trimpath
+    hooks:
+      # Writes the chart package and the cluster tarball into dist/ (attached to
+      # the release as extra_files below). goreleaser has no helm or tarball
+      # builder, and a before hook cannot write to dist/ (goreleaser refuses to
+      # start when dist/ is not empty). A post-build hook runs once per target,
+      # so the script acts on the amd64 target only and runs exactly once.
+      post:
+        - cmd: ./hack/release-assets.sh {{ .Version }} {{ .Tag }} dist {{ .Arch }}
+  - id: user-secrets-init
+    main: ./cmd/user-secrets-init
+    binary: user-secrets-init
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+    flags:
+      - -trimpath
+
+archives:
+  - id: default
+    ids:
+      - user-secrets
+      - user-secrets-init
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- .Version }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else }}{{ .Arch }}{{ end }}
+    files:
+      - LICENSE
+
+checksum:
+  name_template: 'checksums.txt'
+  algorithm: sha256
+  extra_files:
+    - glob: dist/user-secrets-*.tgz
+    - glob: dist/nebari-user-secrets-cluster-*.tar.gz
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  disable: true
+
+release:
+  github:
+    owner: nebari-dev
+    name: nebari-user-secrets
+  draft: false
+  prerelease: auto
+  mode: append
+  extra_files:
+    - glob: dist/user-secrets-*.tgz
+    - glob: dist/nebari-user-secrets-cluster-*.tar.gz
+  header: |
+    ## Installation
+
+    Install the chart from the OCI registry:
+
+    ```bash
+    helm install user-secrets oci://ghcr.io/nebari-dev/charts/user-secrets --version {{ .Version }}
+    ```
+
+    The cluster bundle (admission policies, webhook and RBAC) is attached as
+    `nebari-user-secrets-cluster-{{ .Tag }}.tar.gz`; it is a kustomize base.
+
+    Image:
+    ```
+    ghcr.io/nebari-dev/nebari-user-secrets:{{ .Tag }}
+    ```
+
+# One multi-arch image from the cross-compiled binaries. On a snapshot,
+# goreleaser builds one image per platform (tag suffixed -amd64 / -arm64) and
+# pushes nothing. https://goreleaser.com/customization/package/dockers_v2/
+dockers_v2:
+  - id: nebari-user-secrets
+    dockerfile: Dockerfile.goreleaser
+    ids:
+      - user-secrets
+      - user-secrets-init
+    images:
+      - "ghcr.io/nebari-dev/nebari-user-secrets"
+    tags:
+      - "{{ .Tag }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      "org.opencontainers.image.created": "{{.Date}}"
+      "org.opencontainers.image.title": "nebari-user-secrets"
+      "org.opencontainers.image.version": "{{.Version}}"
+      "org.opencontainers.image.revision": "{{.FullCommit}}"
+      "org.opencontainers.image.source": "https://github.com/nebari-dev/nebari-user-secrets"
+      "org.opencontainers.image.licenses": "Apache-2.0"

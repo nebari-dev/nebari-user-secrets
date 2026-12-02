@@ -1,0 +1,45 @@
+# One-off Job that runs `user-secrets admin rotate-kek` (docs/operations.md,
+# "Rotate the master key"). It runs the service image as the service's
+# ServiceAccount in the service namespace, which already holds the Role on the
+# owner records and user-secrets-kek. Before using it, set:
+#   - metadata.namespace: the service namespace (us-system here)
+#   - image: the image the service Deployment runs
+#   - --actor: your name; it is recorded in every key_event audit line
+# For retire-kek or rotate-dek, change only args (see docs/operations.md).
+# Create it with `kubectl create -f` (generateName gives each run a new name).
+# test/e2e/rotation_test.go creates this file as written, with only the image,
+# the pull policy and, for retire-kek, the args replaced.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: user-secrets-rotate-kek-
+  namespace: us-system
+spec:
+  # A failed rotation names how many owners were done and is safe to re-run;
+  # do not retry it automatically, read its log first.
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: user-secrets
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: admin
+          image: ghcr.io/nebari-dev/nebari-user-secrets:dev
+          args: [admin, rotate-kek, --actor, e2e-admin]
+          env:
+            # The admin commands default --namespace to $POD_NAMESPACE.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

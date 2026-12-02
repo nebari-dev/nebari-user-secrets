@@ -22,15 +22,17 @@ var (
 	ErrLimitExceeded      = errors.New("limit_exceeded")
 	ErrNotFound           = errors.New("not_found")
 	ErrEnvConflict        = errors.New("env_conflict")
+	ErrAppAlreadyBound    = errors.New("app_already_bound")
 	ErrValueRequired      = errors.New("value_required")
 	ErrGrantsNotSupported = errors.New("grants_not_supported")
 )
 
-// Limits bounds what one user may store.
+// Limits bounds what one user may store. The JSON names are the chart's
+// `limits` keys.
 type Limits struct {
-	MaxSecrets     int // secrets per user
-	MaxValueBytes  int // plaintext bytes per value
-	MaxRecordBytes int // encoded record.json bytes
+	MaxSecrets     int `json:"maxSecrets"`     // secrets per user
+	MaxValueBytes  int `json:"maxValueBytes"`  // plaintext bytes per value
+	MaxRecordBytes int `json:"maxRecordBytes"` // encoded record.json bytes
 }
 
 // DefaultLimits returns the limits from the spec.

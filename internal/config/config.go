@@ -96,13 +96,24 @@ func Load(path string) (*Config, error) {
 	if c.Guard.Mode == "" {
 		c.Guard.Mode = GuardEnforced
 	}
+	// A limit may be lowered but never raised past the spec's default: the
+	// store refuses records over 524288 bytes whatever the config says, and
+	// the documented memory bounds assume the defaults are the ceilings.
 	d := service.DefaultLimits()
 	for _, l := range []struct {
+		key string
 		v   *int
 		def int
-	}{{&c.Limits.MaxSecrets, d.MaxSecrets}, {&c.Limits.MaxValueBytes, d.MaxValueBytes}, {&c.Limits.MaxRecordBytes, d.MaxRecordBytes}} {
+	}{
+		{"maxSecrets", &c.Limits.MaxSecrets, d.MaxSecrets},
+		{"maxValueBytes", &c.Limits.MaxValueBytes, d.MaxValueBytes},
+		{"maxRecordBytes", &c.Limits.MaxRecordBytes, d.MaxRecordBytes},
+	} {
 		if *l.v < 0 {
 			return nil, fmt.Errorf("config: limits must not be negative")
+		}
+		if *l.v > l.def {
+			return nil, fmt.Errorf("config: limits.%s must be at most %d", l.key, l.def)
 		}
 		if *l.v == 0 {
 			*l.v = l.def

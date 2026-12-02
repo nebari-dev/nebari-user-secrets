@@ -55,8 +55,9 @@ kubernetes:
   qps: 50
   burst: 100
 
-# Optional overrides of the built-in limits (0 or unset keeps the default):
-# MaxSecrets (50), MaxValueBytes (32768), MaxRecordBytes (524288).
+# Optional per-user limits, which may only be lowered (0 or unset keeps the
+# default; a value above the default fails at startup): maxSecrets (50),
+# maxValueBytes (32768), maxRecordBytes (524288).
 limits: {}
 
 # Sources admitted to the injector port (9443): a list of NetworkPolicy peers

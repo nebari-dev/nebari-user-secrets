@@ -17,3 +17,7 @@ test/e2e/.tmp/
 /e2e.json
 /integration.json
 /journeys.json
+
+# goreleaser output (.goreleaser.yml; hack/release-assets.sh writes the chart
+# package and the cluster tarball into dist/ too)
+/dist/

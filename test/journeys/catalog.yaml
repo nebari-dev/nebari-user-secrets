@@ -162,9 +162,8 @@ journeys:
     checks:
       - id: J10.1
         tier: 3
-        status: planned
-        reason: The init container delivers since Slice 9; the rotation journey (rotate, then a new pod gets the new value; delete removes it) is Task 36
-        until: Slice 11 (Task 36)
+        status: covered
+        tests: [TestRotationOnNebari]
   - id: J11
     feature: F7
     checks:
@@ -208,9 +207,8 @@ journeys:
         tests: [TestNewConsumerByValuesOnly]
       - id: J14.2
         tier: 3
-        status: planned
-        reason: Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari
-        until: Slice 11 (Task 36)
+        status: covered
+        tests: [TestConsumerOnNebari]
   - id: J15
     feature: F9
     checks:
@@ -284,10 +282,8 @@ journeys:
         tests: [TestKEKRotationOnKind, TestKEKMissingFailsClosed]
       - id: J21.2
         tier: 2
-        status: planned
-        tests: [TestKEKRotationDuringStarts]
-        reason: KEK rotation while pods start needs injected pods; the e2e tests come with the operations guide
-        until: Slice 11 (release and operations)
+        status: covered
+        tests: [TestKEKRotationDuringStarts, TestKEKMissingFailsClosedE2E]
   - id: J22
     feature: F8
     checks:
@@ -297,9 +293,8 @@ journeys:
         tests: [TestInjectorFailureModes]
       - id: J22.2
         tier: 3
-        status: planned
-        reason: Tier 3 (journeys.yml) registers test-consumer through the chart values Argo CD installs; Task 36 adds the journey test that creates contract-only test-consumer pods on real Nebari
-        until: Slice 11 (Task 36)
+        status: covered
+        tests: [TestInjectorOnNebari]
 
 platform_checks:
   - id: P3.1

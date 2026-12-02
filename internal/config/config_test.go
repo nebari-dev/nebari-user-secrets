@@ -111,6 +111,22 @@ func TestLoadConfig(t *testing.T) {
 		{name: "unverified is allowed and warns", doc: validBase + "guard:\n  mode: unverified\n", warnings: 1},
 		{name: "unknown guard mode", doc: validBase + "guard:\n  mode: sometimes\n", wantErr: "guard.mode"},
 		{name: "negative limit", doc: validBase + "limits:\n  maxSecrets: -1\n", wantErr: "limits"},
+		{name: "limits at the defaults", doc: validBase + "limits:\n  maxSecrets: 50\n  maxValueBytes: 32768\n  maxRecordBytes: 524288\n",
+			check: func(t *testing.T, c *Config) {
+				if c.Limits != service.DefaultLimits() {
+					t.Errorf("limits = %+v, want defaults", c.Limits)
+				}
+			}},
+		{name: "all limits lowered", doc: validBase + "limits:\n  maxSecrets: 10\n  maxValueBytes: 1024\n  maxRecordBytes: 65536\n",
+			check: func(t *testing.T, c *Config) {
+				want := service.Limits{MaxSecrets: 10, MaxValueBytes: 1024, MaxRecordBytes: 65536}
+				if c.Limits != want {
+					t.Errorf("limits = %+v, want %+v", c.Limits, want)
+				}
+			}},
+		{name: "maxSecrets above the default", doc: validBase + "limits:\n  maxSecrets: 51\n", wantErr: "limits.maxSecrets must be at most 50"},
+		{name: "maxValueBytes above the default", doc: validBase + "limits:\n  maxValueBytes: 32769\n", wantErr: "limits.maxValueBytes must be at most 32768"},
+		{name: "maxRecordBytes above the store's limit", doc: validBase + "limits:\n  maxRecordBytes: 524289\n", wantErr: "limits.maxRecordBytes must be at most 524288"},
 		{name: "missing issuer list", doc: strings.Replace(validBase, `  issuers: ["https://kc.example/realms/nebari"]`+"\n", "", 1), wantErr: "keycloak.issuers"},
 		{name: "empty issuer list", doc: strings.Replace(validBase, `["https://kc.example/realms/nebari"]`, `[]`, 1), wantErr: "keycloak.issuers"},
 		{name: "empty string issuer", doc: strings.Replace(validBase, `["https://kc.example/realms/nebari"]`, `["https://kc.example/realms/nebari", ""]`, 1), wantErr: "keycloak.issuers"},

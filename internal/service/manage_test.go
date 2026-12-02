@@ -170,6 +170,12 @@ func TestBindings(t *testing.T) {
 			in: UpsertInput{Name: "a", Bindings: bind("notebook", "X")}, wantName: "NEBARI_SECRET_X"},
 		{name: "duplicate in one request", in: UpsertInput{Name: "s", Value: []byte("v"),
 			Bindings: []model.Binding{{App: "notebook", Env: "X"}, {App: "notebook", Env: "X"}}}, wantErr: ErrEnvConflict},
+		{name: "same app twice with different suffixes", in: UpsertInput{Name: "s", Value: []byte("v"),
+			Bindings: []model.Binding{{App: "notebook", Env: "X"}, {App: "notebook", Env: "Y"}}}, wantErr: ErrAppAlreadyBound},
+		{name: "two different apps", in: UpsertInput{Name: "s", Value: []byte("v"),
+			Bindings: []model.Binding{{App: "notebook", Env: "X"}, {App: "other", Env: "Y"}}}, wantName: "NEBARI_SECRET_X"},
+		{name: "rebind same app to a new suffix", first: &UpsertInput{Name: "a", Value: []byte("v"), Bindings: bind("notebook", "X")},
+			in: UpsertInput{Name: "a", Bindings: bind("notebook", "Y")}, wantName: "NEBARI_SECRET_Y"},
 		{name: "grants", in: UpsertInput{Name: "s", Value: []byte("v"), Grants: []model.Grant{{Kind: "user", Subject: "x"}}}, wantErr: ErrGrantsNotSupported},
 		{name: "bad secret name", in: UpsertInput{Name: "1bad", Value: []byte("v")}, wantErr: ErrInvalidName},
 	}

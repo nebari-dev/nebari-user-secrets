@@ -11,10 +11,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -225,5 +227,145 @@ func TestManagementOnNebari(t *testing.T) {
 	if len(view.Secrets) != 1 || view.Secrets[0].Name != "vendor_key" ||
 		len(view.Secrets[0].Bindings) != 1 || view.Secrets[0].Bindings[0] != want {
 		t.Fatalf("secrets = %+v, want vendor_key bound as %+v", view.Secrets, want)
+	}
+}
+
+// TestRotationOnNebari: journey check J10.1. A user stores a secret bound to
+// test-consumer and a contract-only pod started afterwards reads it; after a
+// rotate through the management API, a pod started afterwards reads the new
+// value; after a delete, a pod started afterwards has no such file and
+// .status "ok 0". Values are compared by hash and never printed.
+func TestRotationOnNebari(t *testing.T) {
+	ensureConsumer(t)
+	tok := userToken(t)
+	sub := claims(t, tok).Sub
+	resetRecord(t, sub)
+	api := mgmtClient(t)
+	const name, file = "rotation_key", "NEBARI_SECRET_ROTATION_KEY"
+	binding := model.Binding{App: consumerApp, Env: "ROTATION_KEY"}
+	first, second := "first-"+rand.Text(), "second-"+rand.Text()
+
+	putSecret(t, api, tok, name, first, http.StatusCreated, binding)
+	waitPastVerifiedSince(t)
+	t.Run("a pod started after the store reads the value", func(t *testing.T) {
+		checkDelivered(t, runContractPod(t, sub), map[string]string{file: first})
+	})
+
+	// A fresh token for each write: pod starts can outlast the token's
+	// lifetime.
+	putSecret(t, api, userToken(t), name, second, http.StatusOK, binding)
+	t.Run("a pod started after the rotate reads the new value", func(t *testing.T) {
+		checkDelivered(t, runContractPod(t, sub), map[string]string{file: second})
+	})
+
+	status, body := api.do(t, http.MethodDelete, "/api/v1/secrets/"+name, userToken(t), nil)
+	if status != http.StatusNoContent {
+		t.Fatalf("DELETE %s: status %d, want 204; body %s", name, status, body)
+	}
+	t.Run("a pod started after the delete has no such file", func(t *testing.T) {
+		checkDelivered(t, runContractPod(t, sub), map[string]string{})
+	})
+}
+
+// TestConsumerOnNebari: journey check J14.2. On a real Nebari, where
+// test-consumer and its creator are registered only through the chart values
+// Argo CD installs (gitops/values-nebari.yaml), a pod that carries only the
+// workload ServiceAccount, the label and the annotations, created by the
+// registered creator, gets exactly the user's test-consumer secrets as
+// files: the bound one, not the one bound to no app.
+func TestConsumerOnNebari(t *testing.T) {
+	ensureConsumer(t)
+	tok := userToken(t)
+	sub := claims(t, tok).Sub
+	resetRecord(t, sub)
+	api := mgmtClient(t)
+	vendor, unbound := "vendor-"+rand.Text(), "unbound-"+rand.Text()
+	putSecret(t, api, tok, "vendor_key", vendor, http.StatusCreated, model.Binding{App: consumerApp, Env: "VENDOR_KEY"})
+	putSecret(t, api, tok, "unbound_key", unbound, http.StatusCreated)
+	waitPastVerifiedSince(t)
+
+	r := runContractPod(t, sub)
+	checkInjected(t, r.created)
+	checkDelivered(t, r, map[string]string{"NEBARI_SECRET_VENDOR_KEY": vendor})
+}
+
+// podCreateHooks returns "<configuration>/<webhook>" for every mutating
+// webhook in the cluster whose rules can match a pod CREATE.
+func podCreateHooks(t *testing.T) []string {
+	t.Helper()
+	list, err := kube(t).AdmissionregistrationV1().MutatingWebhookConfigurations().List(context.Background(),
+		metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list MutatingWebhookConfigurations: %v", err)
+	}
+	var out []string
+	for _, cfg := range list.Items {
+		for _, wh := range cfg.Webhooks {
+			for _, r := range wh.Rules {
+				ops := slices.ContainsFunc(r.Operations, func(o admissionregistrationv1.OperationType) bool {
+					return o == admissionregistrationv1.Create || o == admissionregistrationv1.OperationAll
+				})
+				group := slices.Contains(r.APIGroups, "") || slices.Contains(r.APIGroups, "*")
+				res := slices.Contains(r.Resources, "pods") || slices.Contains(r.Resources, "*") ||
+					slices.Contains(r.Resources, "*/*")
+				if ops && group && res {
+					out = append(out, cfg.Name+"/"+wh.Name)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// TestInjectorOnNebari: journey check J22.2. In the registered workload
+// namespace, with Pod Security "restricted" enforced, a contract-only pod
+// created by the registered creator is admitted after every mutating webhook
+// of the Nebari install (listed in the log) and carries the injector's
+// pieces, so the injected spec passes "restricted"; it gets its secret; and
+// the injector, sent that stored pod as the API server's reinvocation would
+// send it, allows it with no patch.
+func TestInjectorOnNebari(t *testing.T) {
+	ensureConsumer(t)
+	tok := userToken(t)
+	sub := claims(t, tok).Sub
+	resetRecord(t, sub)
+	api := mgmtClient(t)
+	value := "injector-" + rand.Text()
+	putSecret(t, api, tok, "injector_key", value, http.StatusCreated, model.Binding{App: consumerApp, Env: "INJECTOR_KEY"})
+
+	ns, err := kube(t).CoreV1().Namespaces().Get(context.Background(), consumerNS, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("namespace %s: %v", consumerNS, err)
+	}
+	if ns.Labels[pssEnforce] != pssRestricted {
+		t.Fatalf("namespace %s: %s=%q, want restricted", consumerNS, pssEnforce, ns.Labels[pssEnforce])
+	}
+	hooks := podCreateHooks(t)
+	t.Logf("mutating webhooks that can match a pod CREATE: %v", hooks)
+	for _, want := range []string{"strict.injector.user-secrets.nebari.dev", "soft.injector.user-secrets.nebari.dev"} {
+		if !slices.Contains(hooks, injectorName+"/"+want) {
+			t.Errorf("%s/%s is not among them", injectorName, want)
+		}
+	}
+	waitPastVerifiedSince(t)
+
+	r := runContractPod(t, sub)
+	checkInjected(t, r.created)
+	checkDelivered(t, r, map[string]string{"NEBARI_SECRET_INJECTOR_KEY": value})
+
+	// Control: the same check on the pod as the creator built it gets a
+	// patch, so an empty patch below comes from the injector finding its
+	// pieces in place.
+	if ctl := reinvoke(t, contractPod(t, sub)); !ctl.Allowed || len(ctl.Patch) == 0 {
+		t.Fatalf("control: the pod as built got allowed %v with %d patch bytes, want a patch", ctl.Allowed, len(ctl.Patch))
+	}
+	resp := reinvoke(t, r.created)
+	if !resp.Allowed || len(resp.Patch) != 0 || resp.PatchType != nil {
+		t.Fatalf("reinvocation: allowed %v, patch type %v, %d patch bytes, warnings %v; want allowed with no patch",
+			resp.Allowed, resp.PatchType, len(resp.Patch), resp.Warnings)
+	}
+	if len(resp.Warnings) != 0 {
+		t.Errorf("reinvocation warnings %v, want none", resp.Warnings)
 	}
 }

@@ -13,7 +13,13 @@ registry:
       workloads:
         - namespace: test-consumer
           serviceAccount: tc-workload
-  creators: []
+  # The creator the contract-pod journeys (TestConsumerOnNebari,
+  # TestInjectorOnNebari, TestRotationOnNebari) impersonate; the tests create
+  # its ServiceAccount and the workload one in test-consumer.
+  creators:
+    - username: system:serviceaccount:test-consumer:tc-creator
+      namespaces: [test-consumer]
+      apps: [test-consumer]
 keycloak:
   # Signing keys from the in-cluster Keycloak Service, as NIC's own consumers
   # fetch them (NIC writer.go KeycloakServiceURL; the landing webapi and the

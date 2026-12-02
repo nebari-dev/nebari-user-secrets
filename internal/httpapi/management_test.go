@@ -175,6 +175,7 @@ func TestRoutes(t *testing.T) {
 		{name: "wrapped invalid_name", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: fmt.Errorf("ctx: %w", service.ErrInvalidName), wantStatus: 400, wantErr: "invalid_name"},
 		{name: "not_found delete", method: "DELETE", path: "/api/v1/secrets/a", authz: good, svcErr: service.ErrNotFound, wantStatus: 404, wantErr: "not_found"},
 		{name: "env_conflict", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: service.ErrEnvConflict, wantStatus: 409, wantErr: "env_conflict"},
+		{name: "app_already_bound", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: service.ErrAppAlreadyBound, wantStatus: 409, wantErr: "app_already_bound"},
 		{name: "kek_unavailable", method: "GET", path: "/api/v1/secrets", authz: good, svcErr: fmt.Errorf("x: %w", crypto.ErrKEKUnavailable), wantStatus: 503, wantErr: "kek_unavailable"},
 		{name: "kubernetes_unavailable", method: "GET", path: "/api/v1/secrets", authz: good, svcErr: errors.New("boom"), wantStatus: 503, wantErr: "kubernetes_unavailable"},
 		{name: "kubernetes_unavailable put", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: errors.New("boom"), wantStatus: 503, wantErr: "kubernetes_unavailable"},

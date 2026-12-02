@@ -280,6 +280,85 @@ func TestTLSServerProtocols(t *testing.T) {
 	}
 }
 
+// TestServeTLSLimited: each TLS server accepts at most its cap of
+// connections at once. A connection past the cap is not accepted (its TLS
+// handshake does not finish) until a held connection closes.
+func TestServeTLSLimited(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writePair(t, dir, "user-secrets", time.Now())
+	certs, err := newCertReloader(certPath, keyPath, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mgmt := func() *http.Server { return newTLSServer(managementAddr, ok, certs.GetCertificate) }
+	resolve := func() *http.Server { return newResolveServer(resolveAddr, ok, certs.GetCertificate) }
+	webhook := func() *http.Server { return newWebhookServer(webhookAddr, ok, certs.GetCertificate) }
+	tests := []struct {
+		name  string
+		build func() *http.Server
+		max   int
+	}{
+		{name: "injector webhook", build: webhook, max: 2},
+		{name: "resolve", build: resolve, max: 1},
+		{name: "management", build: mgmt, max: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := tt.build()
+			go func() { _ = serveTLSLimited(srv, ln, tt.max) }()
+			defer func() { _ = srv.Close() }()
+			dial := func(wait time.Duration) (*tls.Conn, error) {
+				c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+				if err != nil {
+					return nil, err
+				}
+				cfg := &tls.Config{
+					InsecureSkipVerify: true, //nolint:gosec // test-only self-signed certificate without SANs
+					MinVersion:         tls.VersionTLS12,
+					NextProtos:         []string{"http/1.1"},
+				}
+				tc := tls.Client(c, cfg)
+				_ = tc.SetDeadline(time.Now().Add(wait))
+				if err := tc.Handshake(); err != nil {
+					_ = c.Close()
+					return nil, err
+				}
+				_ = tc.SetDeadline(time.Time{})
+				return tc, nil
+			}
+			held := make([]*tls.Conn, 0, tt.max)
+			for i := range tt.max {
+				c, err := dial(5 * time.Second)
+				if err != nil {
+					t.Fatalf("connection %d of %d: %v", i+1, tt.max, err)
+				}
+				held = append(held, c)
+			}
+			defer func() {
+				for _, c := range held {
+					_ = c.Close()
+				}
+			}()
+			if c, err := dial(300 * time.Millisecond); err == nil {
+				_ = c.Close()
+				t.Fatalf("connection %d was accepted past the cap of %d", tt.max+1, tt.max)
+			}
+			_ = held[0].Close()
+			held = held[1:]
+			c, err := dial(5 * time.Second)
+			if err != nil {
+				t.Fatalf("connection after one closed: %v", err)
+			}
+			_ = c.Close()
+		})
+	}
+}
+
 // TestNewInjector: the injector takes its init image, resolve URL and token
 // lifetime from the service config, and a config it cannot inject with is
 // refused at startup.

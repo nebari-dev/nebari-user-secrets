@@ -25,6 +25,7 @@ const (
 	reasonPredatesGuard    = "pod_predates_guard"
 	reasonKEKUnavailable   = "kek_unavailable"
 	reasonDecryptFailed    = "decrypt_failed"
+	reasonResolveBusy      = "resolve_busy"
 )
 
 // PodClaimVerifier turns a projected ServiceAccount token into a pod claim.
@@ -57,6 +58,11 @@ type resolveHandler struct {
 	log *slog.Logger
 	// timeout bounds token verification, the pod read and the record read.
 	timeout time.Duration
+	// slots holds one token per resolve that is reading the record,
+	// decrypting or writing its body; slotWait is how long a resolve waits
+	// for a free slot before it is answered 503 resolve_busy.
+	slots    chan struct{}
+	slotWait time.Duration
 }
 
 // NewResolveHandler returns the resolve API: POST /api/v1/resolve with a
@@ -69,7 +75,15 @@ func NewResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.A
 // given, so tests can shorten it.
 func newResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.AuditSink, log *slog.Logger,
 	timeout time.Duration) http.Handler {
-	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout}
+	return newResolveHandlerCapped(v, s, g, a, log, timeout, maxResolvesInFlight, resolveSlotWait)
+}
+
+// newResolveHandlerCapped is newResolveHandler with the in-flight cap and the
+// slot wait given, so tests can shrink them.
+func newResolveHandlerCapped(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.AuditSink, log *slog.Logger,
+	timeout time.Duration, inFlight int, slotWait time.Duration) http.Handler {
+	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout,
+		slots: make(chan struct{}, inFlight), slotWait: slotWait}
 	mux := http.NewServeMux()
 	const path = "/api/v1/resolve"
 	mux.Handle("POST "+path, instrument(log, "httpapi.resolve.", "POST "+path, "resolve", h.resolve))
@@ -96,8 +110,21 @@ const statusWriteTimeout = 5 * time.Second
 // 503 kubernetes_unavailable.
 const resolveTimeout = 20 * time.Second
 
+// maxResolvesInFlight bounds how many resolves read a record, decrypt and
+// write a body at once. One resolve of a full 512 KiB record allocates at
+// most about 6 MiB and holds its encoded body (about 0.5 MiB) until the
+// client has read it, so 8 keep resolve under about 48 MiB of heap (measured
+// with Go 1.26). Without a cap, 200 such resolves held 119 MiB live while
+// their clients read.
+const maxResolvesInFlight = 8
+
+// resolveSlotWait is how long a resolve waits for a slot before it is
+// answered 503 resolve_busy, which the init client retries within its 30 s
+// budget.
+const resolveSlotWait = 5 * time.Second
+
 // resolve answers in the order fixed by the contract: guard, token, pod age,
-// then the owner's record. Every denial emits one resolve_denied line.
+// a free resolve slot, then the owner's record. Every denial emits one resolve_denied line.
 // Delivery status is recorded only when the guard allowed the call, the pod
 // passed verification (or was verified but is not registered), and the pod
 // passed the pod age check, so a pod whose annotations cannot be trusted never
@@ -152,8 +179,23 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.acquire(ctx) {
+		h.deny(w, r, claim.Pod, http.StatusServiceUnavailable, reasonResolveBusy)
+		return
+	}
+	// The slot is given back once the body is written, before the status
+	// write, and on every other way out, a panic included.
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			<-h.slots
+		}
+	}
+	defer release()
 	secrets, err := h.s.Resolve(ctx, claim, mode)
 	if err != nil {
+		release()
 		trace.SpanFromContext(ctx).RecordError(err)
 		switch {
 		case errors.Is(err, crypto.ErrKEKUnavailable):
@@ -174,7 +216,28 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 	writeSized(w, http.StatusOK, "", struct {
 		Secrets []resolvedJSON `json:"secrets"`
 	}{out})
+	release()
 	h.record(w, r, claim, len(out), "")
+}
+
+// acquire takes a resolve slot, waiting at most slotWait (or until ctx ends).
+// It reports whether a slot was taken; resolve gives each taken slot back.
+func (h *resolveHandler) acquire(ctx context.Context) bool {
+	select {
+	case h.slots <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(h.slotWait)
+	defer t.Stop()
+	select {
+	case h.slots <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // deny emits the resolve_denied line and writes the code-only error body.

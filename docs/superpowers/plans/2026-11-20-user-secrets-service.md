@@ -6,7 +6,7 @@
 
 **Architecture:** One Go module with two binaries (`user-secrets`: management API, resolve API, injector webhook, guard, admin commands; `user-secrets-init`: fetch and env wrapper), `internal/` packages behind interfaces, a Helm chart for the namespaced objects and `cluster/` for the cluster-scoped ones. Delivered as eleven stacked slices, each a PR against the previous slice's branch, starting from `docs/user-secrets-design` (nebari-user-secrets#1).
 
-**Tech Stack:** Go 1.26; `k8s.io/{api,apimachinery,client-go}` v0.35.0; `sigs.k8s.io/controller-runtime` v0.23.1 (admission webhook helpers only); `github.com/coreos/go-oidc/v3` v3.21.0; `k8s.io/pod-security-admission` v0.35.0 (tests); `go.opentelemetry.io/otel` v1.45.0; standard library `crypto/aes` and `crypto/cipher`; Helm 3 chart; kind for integration and e2e.
+**Tech Stack:** Go 1.26; `k8s.io/{api,apimachinery,client-go}` v0.35.0; `sigs.k8s.io/controller-runtime` v0.23.1 (admission webhook helpers only); `github.com/coreos/go-oidc/v3` v3.21.0; `k8s.io/pod-security-admission` v0.35.0 (tests); `go.opentelemetry.io/otel` v1.47.0 (and sdk, trace and exporters; `golang.org/x/net` v0.60.0, `google.golang.org/grpc` v1.83.2, indirect, for govulncheck); standard library `crypto/aes` and `crypto/cipher`; Helm 3 chart; kind for integration and e2e.
 
 **Spec:** `docs/design/user-secrets-spec.md` (detailed spec, with Program Design) and `docs/design/user-secrets.md` (design), both in nebari-user-secrets. Slices 7 and 8 implement `docs/superpowers/specs/2026-11-24-ci-tiers-design.md` (CI tiers, with its own Program Design and CI Journeys C1-C8).
 
@@ -1278,6 +1278,29 @@ Task reviews: Task 32 approved after fix round 1 (token and trust mounts only in
 - [ ] **Step 2: Write** `TestKEKRotationDuringStarts` (journey 21 end to end: while 5 injected pods start one after another, run the Job; all 5 get `.status ok`; every record names the new id; `retire-kek` Job succeeds) and `TestKEKMissingFailsClosedE2E` (delete the Secret, restart the Deployment; management and resolve return `503 kek_unavailable`; no new `user-secrets-kek` appears).
 - [ ] **Step 2b: Tier 3 journeys** in `test/journeys/nebari_test.go` (`//go:build journeys`), run by `journeys.yml` against the Nebari it deploys, where `test-consumer` is registered through the chart values Argo CD installs: `TestRotationOnNebari` (J10.1: rotate a secret; a contract-only `test-consumer` pod started afterwards reads the new value; after delete a new pod has no such file), `TestConsumerOnNebari` (J14.2: a pod with only SA, label and annotations created by the registered creator gets exactly the user's `test-consumer` secrets as files), `TestInjectorOnNebari` (J22.2: that pod's injected spec passes Pod Security `restricted` in its namespace alongside NIC's other mutating webhooks, and a reinvocation returns no patch). Flip J10.1, J14.2 and J22.2 to `covered` in the catalog only after a Tier 3 run on a NIC that contains #787 passes them; regenerate `docs/ci/coverage.md`.
 - [ ] **Step 3: Run** e2e: PASS. Update README status and `docs/architecture/contracts.md`.
+
+**Evidence (2026-12-01, Go 1.26.11 toolchain, goreleaser v2.20.3, kind us-e2e created fresh on kindest/node:v1.34.3, Calico v3.32.3, Keycloak 26.8.1, NIC templates at `de81b11`):**
+```
+$ GOTOOLCHAIN=go1.26.11 go test ./... -race -cover -count=1 -> every package ok; internal/admin 81.5%, internal/store 84.9%
+$ GOTOOLCHAIN=go1.26.11 make lint        -> 0 issues
+$ GOTOOLCHAIN=go1.26.11 govulncheck ./... -> No vulnerabilities found (exit 0)
+$ actionlint                             -> exit 0
+$ GOTOOLCHAIN=go1.26.11 goreleaser release --snapshot --clean
+  -> "skipping announce, publish, and validate", "snapshot build: will not push any images", release succeeded;
+     dist/: user-secrets and user-secrets-init for linux/amd64 and linux/arm64 (built with go1.26.11),
+     images ghcr.io/nebari-dev/nebari-user-secrets:v0.0.0-amd64 and -arm64, chart user-secrets-0.0.1-next.tgz,
+     nebari-user-secrets-cluster-v0.0.0.tar.gz, checksums.txt
+$ make e2e-down && make e2e-up && make e2e-test -> 20/20 top-level PASS (333.6 s);
+  TestKEKRotationDuringStarts (18.4 s), TestKEKMissingFailsClosedE2E (23.8 s)
+docs/operations.md "Rotate the master key" followed by hand on us-e2e: rotate-kek Job complete
+  (kek_created k20261201T101305Z, kek_rotated "k20261201T101305Z rewrapped=3", records_by_kek names only the new id);
+  backup taken; retire-kek of the old id complete (kek_retired); retire-kek of the primary refused
+  ("master key k20261201T101305Z is still used by 3 records"), Secret resourceVersion unchanged; deployment 2/2.
+```
+goreleaser v2.20.3 needs Go 1.27.4 or later to build itself, so the snapshot ran a goreleaser binary built with the host's Go and `GOTOOLCHAIN=go1.26.11` for the project's binaries; `release.yml` uses goreleaser-action's prebuilt binary and setup-go installs 1.26.11 from `go.mod`'s `toolchain` line.
+Journeys: 21 covered on kind (J21.2 `TestKEKRotationDuringStarts`). Tier 3 run [46634581440](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/46634581440) (`workflow_dispatch` of `journeys.yml` on `feat/us-11-release` at `2498ffd`, NIC v0.19.0 which contains nebari-infrastructure-core#787, `BLOCKING: true`): `--- PASS: TestRotationOnNebari (16.83s)` with its three subtests (store, rotate, delete), `--- PASS: TestConsumerOnNebari (6.45s)`, `--- PASS: TestInjectorOnNebari (4.57s)`, alongside `TestChartConvergesOnNebari` and `TestManagementOnNebari`; so J10.1, J14.2 and J22.2 are covered. Coverage doc: 28 of 37 journey checks.
+Found during the slice: `govulncheck` reported 7 reachable vulnerabilities through OpenTelemetry, `golang.org/x/net` and grpc (fixed: otel v1.47.0, x/net v0.60.0, grpc v1.83.2; user decision); `go mod tidy` then wrote `go 1.26.0`, which makes setup-go install exactly Go 1.26.0 with 36 standard-library vulnerabilities (fixed: `toolchain go1.26.11`); goreleaser picked the highest tag on the commit, so an rc and a final on one commit would republish the rc (fixed: `GORELEASER_CURRENT_TAG`); the release did not wait for tests (fixed: a tests job gates it); the guide's master-key restore could overwrite the only copy of a newer key (fixed over four rounds: save the live Secret, stop unless it was saved or is NotFound, require jq and non-empty id lists, always merge into a live Secret and never replace it). The Tier 3 values registered no creator, so policy B would have refused every journey pod (fixed: `tc-creator`, scoped as in the kind fixtures).
+Task reviews: Task 35 approved after fix rounds 1 and 2. Task 36 approved after fix rounds 1-4. Minors parked for the final review.
 
 **Checkpoint (controller, after the last task; implementers ignore):** run validation, paste evidence, open PR(s), STOP for go-ahead.
 
