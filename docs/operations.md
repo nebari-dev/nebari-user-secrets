@@ -227,6 +227,44 @@ With the override:
 
 `guard.allowSharedNamespace: true`, which lets the service namespace also hold registered workloads or creators, is accepted only together with the override: every principal that can create pods in that namespace is then trusted with every user's secrets.
 
+## Upgrade and rollback
+
+Each release has two parts: the chart (the service image and its namespaced objects) and the cluster bundle `cluster/`, attached to the GitHub release as `nebari-user-secrets-cluster-<tag>.tar.gz`. The service carries its own copy of `cluster/policies.yaml` and compares both admission policies in the cluster with it (`internal/guard/expect.go`). A replica whose copy differs from the cluster's reports `confirmed_bad` and answers every resolve `503 guard_not_verified` until the two match again.
+
+**Does the release change `cluster/`?** Compare the bundles of the two tags:
+
+```bash
+git diff v0.1.0 v0.2.0 -- cluster/
+```
+
+or unpack both release tarballs and `diff -r` them. A change to `policies.yaml` causes the window described below. The guard compares only the policies, their bindings and the `user-secrets-creators` ConfigMap, so a change to `webhook.yaml` or `rbac.yaml` alone does not.
+
+**Order.** Upgrade the chart first, as at install, then apply the new bundle as soon as the rollout has finished:
+
+```bash
+helm upgrade user-secrets ./chart --namespace us-system -f my-values.yaml
+kubectl rollout status deployment/user-secrets --namespace us-system
+kubectl apply -k cluster/   # the new release's bundle
+```
+
+If the release changes `policies.yaml`, no order avoids a gap, because during a rolling update one of the two versions always disagrees with the cluster. With the chart first, each new replica reports `confirmed_bad` from its start until the bundle is applied, while the old replicas keep delivering until they are replaced or until their next periodic check (every 5 minutes while verified) sees the new replicas' bad marker and stops them too. With the bundle first, every old replica reports `confirmed_bad` at once, until the rollout has replaced it. Readiness does not wait for the guard (`/readyz` reports only the master key), so the rollout is not held up. Expect resolve to answer `503 guard_not_verified` from about the start of the rollout until a few seconds after the bundle is applied (a 2 second settle delay, then the probes). During that window an init container retries for 30 seconds and then gives up: a `soft` pod starts without secrets and its `.status` reads `error guard_not_verified ...`; a `strict` pod's init container exits 1. The kubelet retries it (unless the pod's `restartPolicy` is `Never`), but the window ends with a `verifiedSince` move (below), and a pod created before the new `verifiedSince` is refused `pod_predates_guard` on every later attempt. So a `strict` pod created during the window does not start until it is recreated, and a `soft` pod created then runs without secrets until it is recreated. A release that does not change `policies.yaml` has no such window.
+
+**`verifiedSince` moves.** The guard fingerprints both policies and both bindings by `uid` and `generation`, and the creators ConfigMap by `uid` and `resourceVersion`. When that fingerprint changes, a replica stops delivering (`503 guard_not_verified`, with no grace period) until its probes pass again, then moves `verifiedSince` to an API-server time plus 30 seconds. A replica that saw `confirmed_bad` also leaves a marker in `user-secrets-guard-state` that makes the next verified evaluation move it. Most upgrades do one or both: applying a bundle with changed policies raises their `generation`, and the chart labels the creators ConfigMap with the chart version (`helm.sh/chart`), so upgrading to a new chart version rewrites that ConfigMap. After a move:
+
+- pods already running keep the files and environment they received; nothing is taken from them,
+- a pod that has not received its secrets and was created before the new `verifiedSince` (any time before the move plus 30 seconds, so including the whole window above) is refused `pod_predates_guard` for its whole life and must be recreated,
+- a running pod whose init container runs again (for example after its node restarts) gets `.status` `error pod_predates_guard ...`, because its `creationTimestamp` is older than the new `verifiedSince`. Recreating the pod (stopping and starting the server, or deleting the pod so its controller makes a new one) fixes it.
+
+**Rollback.** Do the same in reverse: roll the chart back, then apply the bundle of the release you are returning to, if it differs:
+
+```bash
+helm rollback user-secrets --namespace us-system
+kubectl rollout status deployment/user-secrets --namespace us-system
+kubectl apply -k cluster/   # the earlier release's bundle
+```
+
+The same window applies, and `verifiedSince` moves forward again; it never moves backwards. An upgrade or rollback does not change the owner records or the master key.
+
 ## Remove
 
 Remove the cluster-scoped objects before the chart. Delete the bindings first, then the injector, then the rest of the bundle, then the chart:

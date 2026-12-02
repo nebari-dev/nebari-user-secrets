@@ -22,6 +22,7 @@ var (
 	ErrLimitExceeded      = errors.New("limit_exceeded")
 	ErrNotFound           = errors.New("not_found")
 	ErrEnvConflict        = errors.New("env_conflict")
+	ErrAppAlreadyBound    = errors.New("app_already_bound")
 	ErrValueRequired      = errors.New("value_required")
 	ErrGrantsNotSupported = errors.New("grants_not_supported")
 )

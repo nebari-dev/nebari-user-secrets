@@ -382,3 +382,71 @@ func TestServiceRecordDelivery(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveSizeBoundedByRecord fills one owner's record through Upsert as far
+// as the limits allow (values of up to MaxValueBytes, then smaller ones, until
+// the record limit or MaxSecrets stops it), each secret bound once to notebook
+// and once to other. A second notebook binding on any secret is refused, so a
+// notebook resolve delivers each stored value exactly once: its plaintext is
+// at most the record's plaintext.
+func TestResolveSizeBoundedByRecord(t *testing.T) {
+	e := newEnv(t, nil)
+	ctx := context.Background()
+	lim := DefaultLimits()
+	stored := map[string]int{} // delivered name -> plaintext bytes
+	total := 0
+	size := lim.MaxValueBytes
+	for i := 0; i < lim.MaxSecrets && size > 0; {
+		name := fmt.Sprintf("s%02d", i)
+		suffix := fmt.Sprintf("K%02d", i)
+		in := UpsertInput{Name: name, Value: bytes.Repeat([]byte{'x'}, size),
+			Bindings: []model.Binding{{App: "notebook", Env: suffix}, {App: "other", Env: suffix}}}
+		_, _, err := e.svc.Upsert(ctx, alice, in)
+		if errors.Is(err, ErrLimitExceeded) {
+			size /= 2
+			continue
+		}
+		if err != nil {
+			t.Fatalf("upsert %s (%d bytes): %v", name, size, err)
+		}
+		stored["NEBARI_SECRET_"+suffix] = size
+		total += size
+		i++
+		// A second binding to the same app is refused whatever its suffix.
+		again := UpsertInput{Name: name, Bindings: append(in.Bindings, model.Binding{App: "notebook", Env: suffix + "_B"})}
+		if _, _, err := e.svc.Upsert(ctx, alice, again); !errors.Is(err, ErrAppAlreadyBound) {
+			t.Fatalf("second notebook binding on %s: err %v, want %v", name, err, ErrAppAlreadyBound)
+		}
+	}
+	rec := e.record(t, alice.Sub)
+	recBytes, err := encodedSize(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recBytes < lim.MaxRecordBytes*9/10 {
+		t.Fatalf("record holds %d bytes, want it filled to near %d", recBytes, lim.MaxRecordBytes)
+	}
+	t.Logf("record: %d secrets, %d encoded bytes, %d plaintext bytes", len(rec.Secrets), recBytes, total)
+
+	got, err := e.svc.Resolve(ctx, claimFor(alice.Sub, "notebook"), "enforced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(stored) {
+		t.Fatalf("resolve returned %d secrets, want %d (one per stored secret)", len(got), len(stored))
+	}
+	delivered := 0
+	for _, r := range got {
+		want, ok := stored[r.Env]
+		if !ok || len(r.Value) != want {
+			t.Fatalf("%s delivered %d bytes, want %d (stored: %v)", r.Env, len(r.Value), want, ok)
+		}
+		delivered += len(r.Value)
+	}
+	if delivered > total {
+		t.Fatalf("resolve delivered %d plaintext bytes, more than the record's %d", delivered, total)
+	}
+	if delivered > lim.MaxRecordBytes {
+		t.Fatalf("resolve delivered %d bytes, more than the record limit %d", delivered, lim.MaxRecordBytes)
+	}
+}

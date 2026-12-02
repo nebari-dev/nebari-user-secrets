@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/net/netutil"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -94,6 +96,37 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
+}
+
+// Connection caps for the TLS ports. A connection held open with an
+// unfinished request header of up to 16 KiB costs the server at most about
+// 93 KiB (measured with Go 1.26, the client in another process), so each cap
+// keeps one port's idle connections under 12 MiB. Connections past the cap
+// wait in the kernel's listen backlog until a held one closes (the 10 s
+// header timeout closes a connection that never finishes a request header,
+// and the 120 s idle timeout one kept alive after a request), so a flood on
+// one port delays that port's clients but cannot exhaust the service's
+// memory.
+const (
+	maxWebhookConns    = 128
+	maxResolveConns    = 128
+	maxManagementConns = 128
+)
+
+// serveTLSLimited serves srv over TLS on ln, accepting at most n connections
+// at once.
+func serveTLSLimited(srv *http.Server, ln net.Listener, n int) error {
+	return srv.ServeTLS(netutil.LimitListener(ln, n), "", "")
+}
+
+// listenAndServeTLSLimited listens on srv.Addr and serves it with
+// serveTLSLimited.
+func listenAndServeTLSLimited(srv *http.Server, n int) error {
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	return serveTLSLimited(srv, ln, n)
 }
 
 // certGetter supplies the serving certificate (certReloader.GetCertificate).
@@ -216,9 +249,9 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	// resolve.
 	webhookSrv := newWebhookServer(webhookAddr, httpapi.NewWebhookHandler(inj, logger), certs.GetCertificate)
 
-	go func() { errc <- tlsSrv.ListenAndServeTLS("", "") }()
-	go func() { errc <- resolveSrv.ListenAndServeTLS("", "") }()
-	go func() { errc <- webhookSrv.ListenAndServeTLS("", "") }()
+	go func() { errc <- listenAndServeTLSLimited(tlsSrv, maxManagementConns) }()
+	go func() { errc <- listenAndServeTLSLimited(resolveSrv, maxResolveConns) }()
+	go func() { errc <- listenAndServeTLSLimited(webhookSrv, maxWebhookConns) }()
 	logger.Info("serving", "resolve", resolveAddr, "management", managementAddr, "injector", webhookAddr,
 		"health", healthAddr)
 

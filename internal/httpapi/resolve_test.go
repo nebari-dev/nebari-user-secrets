@@ -581,3 +581,162 @@ type panicResolver struct{ fakeResolver }
 func (panicResolver) Resolve(context.Context, model.PodClaim, model.GuardMode) ([]model.ResolvedSecret, error) {
 	panic("panic-value")
 }
+
+// gateResolver blocks every Resolve until release is closed, after telling
+// entered, and returns err or one secret. It is safe for concurrent use.
+type gateResolver struct {
+	entered chan struct{}
+	release chan struct{}
+	err     error
+	panics  bool
+	mu      sync.Mutex
+	records []deliveryCall
+}
+
+func (g *gateResolver) Resolve(context.Context, model.PodClaim, model.GuardMode) ([]model.ResolvedSecret, error) {
+	g.entered <- struct{}{}
+	<-g.release
+	if g.panics {
+		panic("resolve panicked")
+	}
+	if g.err != nil {
+		return nil, g.err
+	}
+	return twoSecrs[:1], nil
+}
+
+func (g *gateResolver) RecordDelivery(_ context.Context, c model.PodClaim, count int, reason string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.records = append(g.records, deliveryCall{c.Principal.Sub, string(c.App), count, reason})
+	return nil
+}
+
+// claimVerifier returns its claim for every token; unlike fakePodVerifier it
+// keeps no state, so concurrent requests may share it.
+type claimVerifier struct{ claim model.PodClaim }
+
+func (v claimVerifier) Verify(context.Context, string) (model.PodClaim, error) { return v.claim, nil }
+
+func serveResolve(h http.Handler) *httptest.ResponseRecorder {
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", nil)
+	req.Header.Set("Authorization", "Bearer "+podToken)
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+// TestResolveInFlightCap fills every resolve slot with a resolve blocked in
+// the record read, then checks what one more request gets: a 503
+// resolve_busy once the slot wait ends, with one resolve_denied line and no
+// delivery status; or the slot, if one frees up within the wait.
+func TestResolveInFlightCap(t *testing.T) {
+	tests := []struct {
+		name       string
+		slots      int
+		wait       time.Duration
+		freeOne    bool // release the blocked resolves while the extra request waits
+		wantStatus int
+		wantErr    string
+	}{
+		{name: "one slot busy", slots: 1, wait: 50 * time.Millisecond, wantStatus: 503, wantErr: "resolve_busy"},
+		{name: "two slots busy", slots: 2, wait: 50 * time.Millisecond, wantStatus: 503, wantErr: "resolve_busy"},
+		{name: "slot freed within the wait", slots: 1, wait: 10 * time.Second, freeOne: true, wantStatus: 200},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &gateResolver{entered: make(chan struct{}, tt.slots+1), release: make(chan struct{})}
+			a := &recAudit{}
+			h := newResolveHandlerCapped(claimVerifier{goodClm}, res,
+				resolveGuard{mode: guard.ModeEnforced, allowed: true, since: vsTime}, a, slog.New(slog.DiscardHandler),
+				resolveTimeout, tt.slots, tt.wait)
+			var wg sync.WaitGroup
+			for range tt.slots {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if rr := serveResolve(h); rr.Code != 200 {
+						t.Errorf("blocked resolve: status %d", rr.Code)
+					}
+				}()
+			}
+			for range tt.slots {
+				<-res.entered
+			}
+			if tt.freeOne {
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					close(res.release)
+				}()
+			}
+			got := make(chan *httptest.ResponseRecorder, 1)
+			go func() { got <- serveResolve(h) }()
+			var rr *httptest.ResponseRecorder
+			select {
+			case rr = <-got:
+			case <-time.After(5 * time.Second):
+				if !tt.freeOne {
+					close(res.release)
+				}
+				wg.Wait()
+				t.Fatal("the extra request was not answered while every slot was busy: no in-flight cap")
+			}
+			if !tt.freeOne {
+				close(res.release)
+			}
+			wg.Wait()
+			if rr.Code != tt.wantStatus {
+				t.Fatalf("status %d, want %d; body %q", rr.Code, tt.wantStatus, rr.Body.String())
+			}
+			checkResolveHeaders(t, rr)
+			if tt.wantErr == "" {
+				return
+			}
+			if got := errCode(t, rr); got != tt.wantErr {
+				t.Fatalf("error %q, want %q", got, tt.wantErr)
+			}
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if len(a.denied) != 1 || a.denied[0].reason != tt.wantErr || a.denied[0].pod != goodPod {
+				t.Fatalf("resolve_denied lines %+v, want one %s for %+v", a.denied, tt.wantErr, goodPod)
+			}
+			res.mu.Lock()
+			defer res.mu.Unlock()
+			if len(res.records) != tt.slots {
+				t.Fatalf("delivery status written %d times, want %d (none for the refused request)", len(res.records), tt.slots)
+			}
+		})
+	}
+}
+
+// TestResolveSlotReleased checks that every way out of a resolve that took a
+// slot gives it back: with one slot, requests in a row never get resolve_busy.
+func TestResolveSlotReleased(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		panics     bool
+		wantStatus int
+	}{
+		{name: "success", wantStatus: 200},
+		{name: "panic", panics: true, wantStatus: 500},
+		{name: "decrypt failed", err: crypto.ErrDecrypt, wantStatus: 500},
+		{name: "kek unavailable", err: crypto.ErrKEKUnavailable, wantStatus: 503},
+		{name: "kubernetes unavailable", err: errors.New("boom"), wantStatus: 503},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &gateResolver{entered: make(chan struct{}, 3), release: make(chan struct{}), err: tt.err, panics: tt.panics}
+			close(res.release)
+			h := newResolveHandlerCapped(claimVerifier{goodClm}, res,
+				resolveGuard{mode: guard.ModeEnforced, allowed: true, since: vsTime}, &recAudit{}, slog.New(slog.DiscardHandler),
+				resolveTimeout, 1, 10*time.Millisecond)
+			for i := range 3 {
+				rr := serveResolve(h)
+				if rr.Code != tt.wantStatus {
+					t.Fatalf("request %d: status %d, want %d; body %q", i, rr.Code, tt.wantStatus, rr.Body.String())
+				}
+			}
+		})
+	}
+}
