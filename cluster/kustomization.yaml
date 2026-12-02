@@ -4,6 +4,7 @@ resources:
   - install-config.yaml
   - policies.yaml
   - rbac.yaml
+  - webhook.yaml
 replacements:
   - source:
       kind: ConfigMap
@@ -27,3 +28,16 @@ replacements:
           kind: ClusterRoleBinding
         fieldPaths:
           - subjects.[kind=ServiceAccount].namespace
+      - select:
+          kind: MutatingWebhookConfiguration
+          name: user-secrets-injector
+        fieldPaths:
+          - metadata.annotations.[cert-manager.io/inject-ca-from]
+        options:
+          delimiter: "/"
+          index: 0
+      - select:
+          kind: MutatingWebhookConfiguration
+          name: user-secrets-injector
+        fieldPaths:
+          - webhooks.*.clientConfig.service.namespace

@@ -31,6 +31,8 @@ kubernetes:
   qps: {{ $k.qps | default 0 | float64 }}
   burst: {{ $k.burst | default 0 | int64 }}
 initImage: {{ .Values.initImage | default .Values.image | quote }}
+resolveURL: {{ .Values.resolveURL | default (printf "https://user-secrets.%s.svc:8443/api/v1/resolve" .Release.Namespace) | quote }}
+initTokenSeconds: {{ .Values.initTokenSeconds | default 600 | int64 }}
 {{- end -}}
 
 {{/* The registered workload namespaces, unique and sorted, as a JSON list. */}}

@@ -1,6 +1,8 @@
 # Management port (8444) from the landing frontend pods only; resolve port
 # (8443) from any pod in a registered workload namespace (the service verifies
-# each caller's pod-bound token). The injector port is added with its server.
+# each caller's pod-bound token); injector port (9443) from any source, since
+# the API server's source address depends on the cluster, unless
+# webhookSources narrows it. 9443 serves only patches and carries no values.
 {{- $workloadNS := include "user-secrets.workloadNamespaces" . | fromJsonArray }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -25,6 +27,13 @@ spec:
       ports:
         - protocol: TCP
           port: 8444
+    - ports:
+        - protocol: TCP
+          port: 9443
+      {{- with .Values.webhookSources }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     {{- if $workloadNS }}
     - from:
         - namespaceSelector:

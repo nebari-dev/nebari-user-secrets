@@ -21,7 +21,7 @@ import (
 
 const (
 	usage = "usage: user-secrets-init fetch --url URL --ca FILE --token FILE --dir DIR --bin-dir DIR " +
-		"[--mode soft|strict]"
+		"[--mode soft|strict] [--require-wrapper]"
 	// wrapperName is the name the binary is copied to in --bin-dir.
 	wrapperName = "user-secrets-env"
 	wrapperMode = 0o550
@@ -40,7 +40,8 @@ func main() {
 
 // run dispatches on the name the binary runs under, then on the subcommand,
 // and returns the exit code: 0 on success (and on a delivery failure in soft
-// mode), 1 on a delivery failure in strict mode, 2 on misconfiguration (a
+// mode), 1 on a delivery failure in strict mode (and on a failed wrapper copy
+// with --require-wrapper in either mode), 2 on misconfiguration (a
 // usage error or a malformed --url) in every mode. Under the
 // name user-secrets-env it execs the wrapped command and returns only when
 // that fails (see runEnv).
@@ -73,6 +74,10 @@ func runEnv(args []string, stderr io.Writer) int {
 
 type fetchFlags struct {
 	url, ca, token, dir, binDir, mode string
+	// requireWrapper makes a failed wrapper copy exit 1 in soft mode too: the
+	// injector sets it when the workload is wrapped by user-secrets-env, which
+	// could not start without it.
+	requireWrapper bool
 }
 
 func parseFetch(args []string, stderr io.Writer) (fetchFlags, error) {
@@ -85,6 +90,8 @@ func parseFetch(args []string, stderr io.Writer) (fetchFlags, error) {
 	fs.StringVar(&f.dir, "dir", "", "directory for the secret files and .status")
 	fs.StringVar(&f.binDir, "bin-dir", "", "directory to copy "+wrapperName+" into")
 	fs.StringVar(&f.mode, "mode", "soft", "failure mode: soft (exit 0) or strict (exit 1)")
+	fs.BoolVar(&f.requireWrapper, "require-wrapper", false,
+		"exit 1 when "+wrapperName+" cannot be copied, even in soft mode")
 	if err := fs.Parse(args); err != nil {
 		return f, err
 	}
@@ -134,6 +141,9 @@ func runFetch(ctx context.Context, args []string, stderr io.Writer) int {
 	// The wrapper is installed whatever the outcome, so it can warn about .status.
 	if err := installWrapper(selfExe, f.binDir); err != nil {
 		_, _ = fmt.Fprintf(stderr, "user-secrets-init: install %s: %v\n", wrapperName, err)
+		if f.requireWrapper {
+			return 1
+		}
 		ok = false
 	}
 	if !ok && f.mode == "strict" {

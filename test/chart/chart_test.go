@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/pod-security-admission/api"
@@ -26,6 +28,7 @@ const (
 	valuesFile = "../../chart/ci/lint-values.yaml"
 	releaseNS  = "us-system"
 	kindRole   = "Role"
+	kindCM     = "ConfigMap"
 )
 
 // object is the part of a manifest these tests inspect.
@@ -171,9 +174,9 @@ func TestNetworkPolicyPorts(t *testing.T) {
 			if len(spec.PolicyTypes) != 1 || spec.PolicyTypes[0] != "Ingress" {
 				t.Fatalf("policyTypes = %v, want [Ingress]", spec.PolicyTypes)
 			}
-			wantRules := 1
+			wantRules := 2 // management and injector
 			if tt.wantResolveNS != nil {
-				wantRules = 2
+				wantRules = 3
 			}
 			if len(spec.Ingress) != wantRules {
 				t.Fatalf("want %d ingress rules, got %d", wantRules, len(spec.Ingress))
@@ -188,6 +191,7 @@ func TestNetworkPolicyPorts(t *testing.T) {
 
 			checkManagementRule(t, byPort)
 			checkResolveRule(t, byPort, tt.wantResolveNS)
+			checkInjectorRule(t, byPort)
 		})
 	}
 }
@@ -230,6 +234,19 @@ func checkManagementRule(t *testing.T, byPort map[int]npRule) {
 	}
 	if got := f.PodSelector.MatchLabels["app.kubernetes.io/name"]; got != "nebari-landing" {
 		t.Errorf("pod selector = %v, want the landing selector", f.PodSelector.MatchLabels)
+	}
+}
+
+// checkInjectorRule: 9443 from any source (the API server's address depends
+// on the cluster), as a rule with no from entries.
+func checkInjectorRule(t *testing.T, byPort map[int]npRule) {
+	t.Helper()
+	r, ok := byPort[9443]
+	if !ok {
+		t.Fatal("no 9443 rule")
+	}
+	if len(r.From) != 0 {
+		t.Errorf("9443 from = %+v, want none (any source)", r.From)
 	}
 }
 
@@ -520,6 +537,223 @@ func TestConfigMapLoads(t *testing.T) {
 	}
 	if _, err := cfg.BuildRegistry(); err != nil {
 		t.Errorf("BuildRegistry: %v", err)
+	}
+}
+
+// TestInjectorPorts: the Service and the Deployment both expose the
+// injector's port 9443 alongside resolve and management.
+func TestInjectorPorts(t *testing.T) {
+	objs := render(t)
+	var svc struct {
+		Spec struct {
+			Ports []struct {
+				Name       string `json:"name"`
+				Port       int    `json:"port"`
+				TargetPort int    `json:"targetPort"`
+			} `json:"ports"`
+		} `json:"spec"`
+	}
+	if err := sigsyaml.Unmarshal(find(t, objs, "Service").Raw, &svc); err != nil {
+		t.Fatal(err)
+	}
+	var dep struct {
+		Spec struct {
+			Template struct {
+				Spec corev1.PodSpec `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := sigsyaml.Unmarshal(find(t, objs, "Deployment").Raw, &dep); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		port int
+	}{
+		{name: "resolve", port: 8443},
+		{name: "management", port: 8444},
+		{name: "injector", port: 9443},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			found := false
+			for _, p := range svc.Spec.Ports {
+				if p.Name == tt.name {
+					found = p.Port == tt.port && p.TargetPort == tt.port
+				}
+			}
+			if !found {
+				t.Errorf("Service has no port %s %d -> %d: %+v", tt.name, tt.port, tt.port, svc.Spec.Ports)
+			}
+			found = false
+			for _, p := range dep.Spec.Template.Spec.Containers[0].Ports {
+				if p.Name == tt.name {
+					found = int(p.ContainerPort) == tt.port
+				}
+			}
+			if !found {
+				t.Errorf("container has no port %s %d", tt.name, tt.port)
+			}
+		})
+	}
+}
+
+// TestConfigMapInjector: the rendered config gives the injector the service
+// image as the init image, the release's in-cluster resolve URL and a
+// 600-second token unless the values override them, and config.Load
+// accepts it.
+func TestConfigMapInjector(t *testing.T) {
+	const image = "ghcr.io/nebari-dev/nebari-user-secrets:dev"
+	tests := []struct {
+		name      string
+		sets      []string
+		wantImage string
+		wantURL   string
+		wantSecs  int64
+	}{
+		{name: "defaults", wantImage: image,
+			wantURL: "https://user-secrets." + releaseNS + ".svc:8443/api/v1/resolve", wantSecs: 600},
+		{name: "overrides", sets: []string{"initImage=mirror.example/user-secrets@sha256:abc",
+			"resolveURL=https://us.example.svc:8443/api/v1/resolve", "initTokenSeconds=3600"},
+			wantImage: "mirror.example/user-secrets@sha256:abc",
+			wantURL:   "https://us.example.svc:8443/api/v1/resolve", wantSecs: 3600},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := helmTemplate(t, tt.sets...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfgYAML string
+			for _, o := range parse(t, out) {
+				if o.Kind == kindCM && o.Metadata.Name == "user-secrets-config" {
+					cfgYAML = o.Data["config.yaml"]
+				}
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(cfgYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatalf("config.Load: %v\n%s", err, cfgYAML)
+			}
+			if cfg.InitImage != tt.wantImage || cfg.ResolveURL != tt.wantURL || cfg.InitTokenSeconds != tt.wantSecs {
+				t.Errorf("initImage, resolveURL, initTokenSeconds = %q, %q, %d; want %q, %q, %d",
+					cfg.InitImage, cfg.ResolveURL, cfg.InitTokenSeconds, tt.wantImage, tt.wantURL, tt.wantSecs)
+			}
+			for _, key := range []string{"resolveURL:", "initTokenSeconds:"} {
+				if !strings.Contains(cfgYAML, "\n"+key) {
+					t.Errorf("rendered config does not set %s itself:\n%s", key, cfgYAML)
+				}
+			}
+		})
+	}
+}
+
+// TestWebhookSources: 9443 admits any source by default; webhookSources
+// narrows it to the given peers.
+func TestWebhookSources(t *testing.T) {
+	tests := []struct {
+		name     string
+		sets     []string
+		wantFrom []networkingv1.NetworkPolicyPeer
+	}{
+		{name: "default: any source"},
+		{name: "control-plane CIDR", sets: []string{"webhookSources[0].ipBlock.cidr=10.0.0.0/24"},
+			wantFrom: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.0/24"}}}},
+		{name: "two CIDRs",
+			sets: []string{"webhookSources[0].ipBlock.cidr=10.0.0.0/24", "webhookSources[1].ipBlock.cidr=172.16.0.0/16"},
+			wantFrom: []networkingv1.NetworkPolicyPeer{
+				{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.0/24"}}, {IPBlock: &networkingv1.IPBlock{CIDR: "172.16.0.0/16"}}}},
+		{name: "namespace and pod selector, CIDR with except",
+			sets: []string{
+				"webhookSources[0].namespaceSelector.matchLabels.tier=control-plane",
+				"webhookSources[0].podSelector.matchLabels.component=kube-apiserver",
+				"webhookSources[1].ipBlock.cidr=10.0.0.0/8",
+				"webhookSources[1].ipBlock.except[0]=10.1.0.0/16",
+			},
+			wantFrom: []networkingv1.NetworkPolicyPeer{
+				{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "control-plane"}},
+					PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"component": "kube-apiserver"}},
+				},
+				{IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.0/8", Except: []string{"10.1.0.0/16"}}},
+			}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := helmTemplate(t, tt.sets...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var np struct {
+				Spec struct {
+					Ingress []struct {
+						From  []networkingv1.NetworkPolicyPeer `json:"from"`
+						Ports []struct {
+							Port int `json:"port"`
+						} `json:"ports"`
+					} `json:"ingress"`
+				} `json:"spec"`
+			}
+			if err := sigsyaml.Unmarshal(find(t, parse(t, out), "NetworkPolicy").Raw, &np); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, r := range np.Spec.Ingress {
+				if len(r.Ports) == 1 && r.Ports[0].Port == 9443 {
+					found = true
+					if !reflect.DeepEqual(r.From, tt.wantFrom) {
+						t.Errorf("9443 from = %+v, want %+v", r.From, tt.wantFrom)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("no 9443 rule")
+			}
+		})
+	}
+}
+
+// TestGoMemLimit: the service container gets GOMEMLIMIT from goMemLimit,
+// below the container memory limit, and none when goMemLimit is empty.
+func TestGoMemLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		sets []string
+		want string // "" means no GOMEMLIMIT
+	}{
+		{name: "default", want: "230MiB"},
+		{name: "set", sets: []string{"goMemLimit=900MiB"}, want: "900MiB"},
+		{name: "disabled", sets: []string{"goMemLimit="}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := helmTemplate(t, tt.sets...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var dep struct {
+				Spec struct {
+					Template struct {
+						Spec corev1.PodSpec `json:"spec"`
+					} `json:"template"`
+				} `json:"spec"`
+			}
+			if err := sigsyaml.Unmarshal(find(t, parse(t, out), "Deployment").Raw, &dep); err != nil {
+				t.Fatal(err)
+			}
+			got, n := "", 0
+			for _, e := range dep.Spec.Template.Spec.Containers[0].Env {
+				if e.Name == "GOMEMLIMIT" {
+					got, n = e.Value, n+1
+				}
+			}
+			if got != tt.want || n > 1 {
+				t.Errorf("GOMEMLIMIT = %q (%d entries), want %q", got, n, tt.want)
+			}
+		})
 	}
 }
 

@@ -7,10 +7,12 @@ bin
 docs
 test
 hack
-# The service embeds cluster/policies.yaml (cluster/embed.go); the rest stays out.
+# The service embeds cluster/policies.yaml and cluster/webhook.yaml
+# (cluster/embed.go); the rest stays out.
 cluster/*
 !cluster/embed.go
 !cluster/policies.yaml
+!cluster/webhook.yaml
 *.md
 CLAUDE.md
 coverage.out

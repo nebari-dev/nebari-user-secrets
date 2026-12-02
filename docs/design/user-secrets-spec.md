@@ -245,7 +245,7 @@ No `namespaceSelector`: policy B already limits labelled pods to registered name
 
 **Failure.** When the injector is unreachable, a `soft` pod starts without any delivery piece: no files, no `.status`, no wrapper. A missing `.status` is therefore the user-visible sign of an injection failure, and the landing page's help text says so; admins see it in the API server's admission webhook metrics. A `strict` pod is refused at creation and the creator gets the API error: KubeSpawner reports a spawn failure; how the dask-gateway controller handles a refused pod is a planning verification.
 
-**Network.** The API server must reach `:9443`; its source address depends on the cluster (control-plane nodes, or a managed control plane outside the pod network), so the service's NetworkPolicy admits `:9443` from any source. The port serves only patches and carries no values.
+**Network.** The API server must reach `:9443`; its source address depends on the cluster (control-plane nodes, or a managed control plane outside the pod network), so the service's NetworkPolicy admits `:9443` from any source. The port serves only patches and carries no values. Accepted trade-off (decided 2026-11-26): anything that can reach `:9443`, and any pod creator through the API server, can keep the injector busy so it answers `503`; while it does, every labelled `strict` pod is refused and every `soft` pod starts without delivery, exactly as during an injector outage. The service bounds the webhook's memory (request size, concurrent requests, pod shape, `GOMEMLIMIT`), so resolve and the management API stay up. A chart value can narrow the sources allowed on `:9443` where the API server's address is known.
 
 ## Consumer contract (pack-independent)
 

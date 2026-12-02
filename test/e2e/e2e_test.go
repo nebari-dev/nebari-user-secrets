@@ -29,9 +29,9 @@ import (
 )
 
 // TestServiceReadyUnderPolicy: with the chart's NetworkPolicy in force (which
-// admits only 8444 from the landing pods and 8443 from the registered workload
-// namespaces), every replica still passes the kubelet's readiness probe on
-// 8080.
+// admits only 8444 from the landing pods, 8443 from the registered workload
+// namespaces and 9443 from any source), every replica still passes the
+// kubelet's readiness probe on 8080.
 func TestServiceReadyUnderPolicy(t *testing.T) {
 	ctx := context.Background()
 	cs := kube(t)
@@ -43,20 +43,26 @@ func TestServiceReadyUnderPolicy(t *testing.T) {
 		t.Fatalf("NetworkPolicy policyTypes = %v, want [Ingress]", got)
 	}
 	tcp := corev1.ProtocolTCP
-	rule := func(port int, peer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicyIngressRule {
+	anySource := func(port int) networkingv1.NetworkPolicyIngressRule {
 		return networkingv1.NetworkPolicyIngressRule{
 			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(int32(port)))}},
-			From:  []networkingv1.NetworkPolicyPeer{peer},
 		}
 	}
+	rule := func(port int, peer networkingv1.NetworkPolicyPeer) networkingv1.NetworkPolicyIngressRule {
+		r := anySource(port)
+		r.From = []networkingv1.NetworkPolicyPeer{peer}
+		return r
+	}
 	// Exactly as the chart renders them for test/e2e/fixtures: the landing
-	// pods (namespace and pod selector) on 8444, the registered workload
-	// namespaces (sorted) on 8443, no other peer and no other port.
+	// pods (namespace and pod selector) on 8444, the injector port 9443 from
+	// any source (the API server), the registered workload namespaces
+	// (sorted) on 8443, no other peer and no other port.
 	wantRules := []networkingv1.NetworkPolicyIngressRule{
 		rule(8444, networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": landingNS}},
 			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": "nebari-landing"}},
 		}),
+		anySource(9443),
 		rule(8443, networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
 				Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpIn,
@@ -76,7 +82,7 @@ func TestServiceReadyUnderPolicy(t *testing.T) {
 			t.Fatalf("NetworkPolicy ingress rule %d port = %v, want %d (a nil port admits every port)",
 				i, port, wantRules[i].Ports[0].Port.IntValue())
 		}
-		if len(r.From) == 0 {
+		if len(r.From) == 0 && len(wantRules[i].From) != 0 {
 			t.Fatalf("NetworkPolicy ingress rule %d has no peers (admits every source)", i)
 		}
 		if !equality.Semantic.DeepEqual(r, wantRules[i]) {

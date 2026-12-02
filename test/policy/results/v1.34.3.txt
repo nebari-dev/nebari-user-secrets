@@ -20,7 +20,7 @@ You can now use your cluster with:
 
 kubectl cluster-info --context kind-us-vap-spike
 
-Have a question, bug, or feature request? Let us know! https://kind.sigs.k8s.io/#community 🙂
+Have a nice day! 👋
 Server Version: v1.34.3
 == setup
 == waiting for policies to take effect
@@ -53,7 +53,7 @@ PASS  admin mints a token for another audience
 PASS  pod with user-secrets projected token becomes Ready
 == TokenReview extras for a pod-bound token (open question 5)
       authenticated: True | user: system:serviceaccount:hub-ns:notebook-wl
-      extra: {"authentication.kubernetes.io/credential-id": ["JTI=b2dc17b3-c9cc-4164-a42a-afe3f9446a66"], "authentication.kubernetes.io/node-name": ["us-vap-spike-control-plane"], "authentication.kubernetes.io/node-uid": ["c551f005-ce61-495c-ab04-774fe4137894"], "authentication.kubernetes.io/pod-name": ["nb-a"], "authentication.kubernetes.io/pod-uid": ["729b3e92-bd32-48f6-9d41-c978e0c575fd"]}
+      extra: {"authentication.kubernetes.io/credential-id": ["JTI=d68c8b63-5ad9-421b-8b07-01806d7eeb0c"], "authentication.kubernetes.io/node-name": ["us-vap-spike-control-plane"], "authentication.kubernetes.io/node-uid": ["0291bb4e-1444-45e9-bab5-fc7c84bc591b"], "authentication.kubernetes.io/pod-name": ["nb-a"], "authentication.kubernetes.io/pod-uid": ["8c9e4d6c-5e72-4816-a4c3-33f1f70dae66"]}
 PASS  TokenReview extra carries pod-name and pod-uid
 == service account: dry-run only, and the probe
 PASS  service SA creates a real pod
@@ -78,10 +78,10 @@ PASS  guard rules still active: user-secrets token by mallory
 PASS  hub creates labelled pod again after restore
 == Warn-only binding stops enforcement (guard must treat as bad), and the change is detectable
 PASS  with [Warn], mallory's labelled pod is admitted (real create)
-      binding before: rv/gen/uid 512 1 6a203326-e10e-46a7-9abf-0e868d211a35; after Warn and back to Deny: 618 3 6a203326-e10e-46a7-9abf-0e868d211a35
-      pod admitted under Warn created 2026-11-25T13:47:26Z; newest managedFields time on the binding 2026-11-25T13:47:17Z (not used: it does not advance on a value change)
+      binding before: rv/gen/uid 490 1 c269f6df-6b33-4541-a80b-6c3ecb28e9e0; after Warn and back to Deny: 611 3 c269f6df-6b33-4541-a80b-6c3ecb28e9e0
+      pod admitted under Warn created 2026-11-30T14:17:48Z; newest managedFields time on the binding 2026-11-30T14:17:36Z (not used: it does not advance on a value change)
 PASS  Warn-and-restore is detectable: resourceVersion changed and generation advanced by 2, uid unchanged
-      after delete and re-create: 621 1 7ec7fcfb-d5cb-4953-9622-7800be08db5f
+      after delete and re-create: 614 1 ef6f7290-bf78-4eed-a3a9-e75e8fa4c592
 PASS  delete-and-recreate is detectable: uid changed
 
 RESULT: 42 passed, 0 failed

@@ -103,8 +103,8 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J12.2 | F4 | On kind: guard fail-closed, `verifiedSince` moves, resolve refused while unverified and for predating pods | 2 | covered |
 | J13.1 | F3 | Byte-for-byte values in a test-consumer pod | 2 | covered |
 | J13.2 | F3 | Byte-for-byte in notebook and Dask pods | 3 | not-covered: pack integrations not released |
-| J14.1 | F8 | New consumer by values only, on kind | 2 | planned: Slice 10 |
-| J14.2 | F8 | New consumer pack installed by Argo CD on real Nebari resolves its secrets | 3 | planned: Slice 10 |
+| J14.1 | F8 | New consumer by values only, on kind | 2 | covered |
+| J14.2 | F8 | New consumer pack installed by Argo CD on real Nebari resolves its secrets | 3 | planned: Slice 11 (Task 36) |
 | J15.1 | F9 | Missing ConfigMap and unannotated pods, policy matrix | 2 (policy matrix) | covered |
 | J15.2 | F9 | dsp and dask-gateway-pack golden files | - | not-covered: lives in those repos |
 | J16.1 | F3 | Dask keeps scaling after the session ends | - | not-covered: dask-gateway-pack integration not released |
@@ -118,8 +118,8 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J20.2 | F6 | On kind: records hold no plaintext; a swapped entry fails resolve with `decrypt_failed` | 2 (e2e and integration) | covered |
 | J21.1 | F6 | On kind: KEK rotation rewraps every record; a missing KEK fails closed | 2 (integration) | covered |
 | J21.2 | F6 | KEK rotation while pods start, every start gets its secrets | 2 | planned: Slice 11 |
-| J22.1 | F8 | Injector and failure modes on kind | 2 | planned: Slice 10 |
-| J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 10 |
+| J22.1 | F8 | Injector and failure modes on kind | 2 | covered |
+| J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 11 (Task 36) |
 | P3.1 | F4, F11 | Platform check: the chart converges through Argo CD on real NIC, with its certificate issued by `nebari-ca-issuer` and trusted through the bundle | 3 | planned: Slice 8 (covered once the proof run passes) |
 
 `P3.1` is a platform check, not a journey, and the catalog labels it so; a green Tier 3 with only `P3.1` and `J1.3` covered is reported as such, never as "journeys pass". "Covered" means the named test functions exist and run in that tier; the catalog names each one. Tier 2 includes the `integration`-tagged tests (`internal/store`, `internal/admin`), which run against the Tier 2 kind cluster in the `tier2-e2e` job; before Slice 7 no CI job ran them. Checks that once read "1 and 2" are split into a Tier 1 and a Tier 2 check, because a check has one tier. Found by the catalog check itself on its first run (2026-11-25): the first draft of this table claimed Tier 2 coverage for J17.1, J20 and J21 that only unit tests or unrun integration tests gave.
