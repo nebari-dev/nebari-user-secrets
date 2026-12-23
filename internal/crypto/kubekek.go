@@ -142,8 +142,12 @@ func (k *KubernetesKEK) install(s *corev1.Secret, read secretRead) (map[string][
 	return k.keys, k.primary, nil
 }
 
-// load reads the Secret and replaces the cache. It never writes.
+// load reads the Secret and replaces the cache. It never writes. It takes at
+// most refreshTimeout: a write that wraps under the key it returns must finish
+// within retireWait, or the key could be retired first and the secret lost.
 func (k *KubernetesKEK) load(ctx context.Context) (map[string][]byte, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
 	read := k.startRead()
 	s, err := k.c.CoreV1().Secrets(k.namespace).Get(ctx, kekSecretName, metav1.GetOptions{})
 	if err != nil {
@@ -324,9 +328,7 @@ func (k *KubernetesKEK) refresh(ctx context.Context) {
 	if !stale {
 		return
 	}
-	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
-	defer cancel()
-	if _, _, err := k.load(lctx); err != nil {
+	if _, _, err := k.load(context.WithoutCancel(ctx)); err != nil {
 		trace.SpanFromContext(ctx).RecordError(err)
 		k.mu.Lock()
 		if k.checked.Equal(now) { // no other read has succeeded since
