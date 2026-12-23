@@ -82,7 +82,7 @@ func countByKEK(ctx context.Context, s Store) (map[string]int, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", model.SecretName(o), err)
 		}
 		counts[rec.DataKey.KEKID]++
 	}
@@ -125,7 +125,7 @@ func RotateKEK(ctx context.Context, s Store, k KEK, seal *crypto.Sealer, a crypt
 		}
 		if err != nil {
 			sp.RecordError(err)
-			return Report{Rewrapped: rewrapped}, fmt.Errorf("rewrap failed after %d of %d owners: %w", i, len(owners), err)
+			return Report{Rewrapped: rewrapped}, fmt.Errorf("rewrap failed after %d of %d owners, at %s: %w", i, len(owners), model.SecretName(o), err)
 		}
 		if changed {
 			rewrapped++
@@ -221,7 +221,7 @@ func RotateDEK(ctx context.Context, s Store, seal *crypto.Sealer, a crypto.KeyAu
 		}
 		if err != nil {
 			sp.RecordError(err)
-			return Report{Rewrapped: rotated}, fmt.Errorf("rotate data key failed after %d of %d owners: %w", i, len(owners), err)
+			return Report{Rewrapped: rotated}, fmt.Errorf("rotate data key failed after %d of %d owners, at %s: %w", i, len(owners), model.SecretName(o), err)
 		}
 		rotated++
 		a.KeyEvent(ctx, "dek_rotated", o, actor, "")

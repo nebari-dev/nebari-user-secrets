@@ -108,7 +108,7 @@ func (m *MemoryKEK) key(id string) ([]byte, bool) {
 	return k, ok
 }
 
-// Wrap wraps dek under the primary key, or returns ErrUnknownKEK if the
+// Wrap wraps dek under the primary key, or returns ErrKEKUnavailable if the
 // primary id has no key.
 func (m *MemoryKEK) Wrap(ctx context.Context, dek []byte, ownerSub string) (model.WrappedKey, error) {
 	_, span := otel.Tracer("nebari-user-secrets").Start(ctx, "crypto.MemoryKEK.Wrap")
@@ -118,8 +118,8 @@ func (m *MemoryKEK) Wrap(ctx context.Context, dek []byte, ownerSub string) (mode
 	m.mu.RUnlock()
 	k, ok := m.key(id)
 	if !ok {
-		span.RecordError(ErrUnknownKEK)
-		return model.WrappedKey{}, ErrUnknownKEK
+		span.RecordError(ErrKEKUnavailable)
+		return model.WrappedKey{}, ErrKEKUnavailable
 	}
 	ct, err := WrapWithKey(k, dek, ownerSub)
 	if err != nil {
@@ -129,15 +129,15 @@ func (m *MemoryKEK) Wrap(ctx context.Context, dek []byte, ownerSub string) (mode
 	return model.WrappedKey{KEKID: id, Ciphertext: ct}, nil
 }
 
-// Unwrap unwraps w under the key named by w.KEKID. It returns ErrUnknownKEK
+// Unwrap unwraps w under the key named by w.KEKID. It returns ErrKEKUnavailable
 // for an id it does not hold and ErrDecrypt for any other failure.
 func (m *MemoryKEK) Unwrap(ctx context.Context, w model.WrappedKey, ownerSub string) ([]byte, error) {
 	_, span := otel.Tracer("nebari-user-secrets").Start(ctx, "crypto.MemoryKEK.Unwrap")
 	defer span.End()
 	k, ok := m.key(w.KEKID)
 	if !ok {
-		span.RecordError(ErrUnknownKEK)
-		return nil, ErrUnknownKEK
+		span.RecordError(ErrKEKUnavailable)
+		return nil, ErrKEKUnavailable
 	}
 	dek, err := UnwrapWithKey(k, w.Ciphertext, ownerSub)
 	if err != nil {

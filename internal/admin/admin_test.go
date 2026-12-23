@@ -437,3 +437,66 @@ func TestRetireRefusedWhileInUse(t *testing.T) {
 	}
 	assertValuesOpen(t, e)
 }
+
+// Retiring a key deletes it for good, so any doubt about its use must keep it.
+func TestRetireKeepsKeyWhenUsageUnknown(t *testing.T) {
+	const kekName = "user-secrets-kek"
+	tests := []struct{ name, verb string }{
+		{"listing records fails", "list"},
+		{"reading a record fails", "get"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			e, old := newEnv(t)
+			if _, err := e.kek.AddKey(ctx); err != nil {
+				t.Fatal(err)
+			}
+			failing := true
+			e.cs.PrependReactor(tt.verb, "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if g, ok := a.(k8stesting.GetAction); !failing || (ok && g.GetName() == kekName) {
+					return false, nil, nil
+				}
+				return true, nil, errors.New("boom")
+			})
+			if err := RetireKEK(ctx, e.st, e.kek, old); err == nil {
+				t.Error("want an error")
+			}
+			failing = false
+			if e.audit.count("kek_retired") != 0 {
+				t.Error("kek_retired emitted")
+			}
+			sec, err := e.cs.CoreV1().Secrets(ns).Get(ctx, kekName, metav1.GetOptions{})
+			if err != nil || len(sec.Data[old]) != 32 {
+				t.Errorf("old key gone: %v", err)
+			}
+		})
+	}
+}
+
+func TestRotationFailureNamesRecord(t *testing.T) {
+	ctx := context.Background()
+	e, _ := newEnv(t)
+	rec, v, err := e.st.Get(ctx, "sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.DataKey.Ciphertext[0] ^= 1
+	if _, err := e.st.Put(ctx, rec, v); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		run  func() error
+	}{
+		{"rotate-kek", func() error { _, err := RotateKEK(ctx, e.st, e.kek, e.sealer, e.audit, "admin"); return err }},
+		{"rotate-dek", func() error { _, err := RotateDEK(ctx, e.st, e.sealer, e.audit, "admin", ""); return err }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.run(); err == nil || !strings.Contains(err.Error(), model.SecretName("sub-1")) {
+				t.Fatalf("err = %v, want it to name the record", err)
+			}
+		})
+	}
+}

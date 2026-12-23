@@ -246,12 +246,23 @@ func (s *KubernetesSecretStore) Deliveries(ctx context.Context, ownerSub string)
 func (s *KubernetesSecretStore) AnyRecords(ctx context.Context) (bool, error) {
 	ctx, sp := span(ctx, "AnyRecords")
 	defer sp.End()
-	l, err := s.secrets().List(ctx, metav1.ListOptions{LabelSelector: recordLabel + "=owner", Limit: 1})
-	if err != nil {
-		sp.RecordError(err)
-		return false, fmt.Errorf("list records: %w", err)
+	opts := metav1.ListOptions{LabelSelector: recordLabel + "=owner", Limit: 1}
+	for {
+		l, err := s.secrets().List(ctx, opts)
+		if err != nil {
+			sp.RecordError(err)
+			return false, fmt.Errorf("list records: %w", err)
+		}
+		// A limited, filtered list may return an empty page with a continue
+		// token, so only an empty token means there are no records.
+		if len(l.Items) > 0 {
+			return true, nil
+		}
+		if l.Continue == "" {
+			return false, nil
+		}
+		opts.Continue = l.Continue
 	}
-	return len(l.Items) > 0, nil
 }
 
 // ListOwners returns the ownerSub read from every owner record, sorted.
@@ -269,6 +280,7 @@ func (s *KubernetesSecretStore) ListOwners(ctx context.Context) ([]string, error
 		for i := range l.Items {
 			rec, err := decodeRecord(&l.Items[i])
 			if err != nil {
+				err = fmt.Errorf("%s: %w", l.Items[i].Name, err)
 				sp.RecordError(err)
 				return nil, err
 			}

@@ -3,9 +3,9 @@ package crypto
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,11 +25,6 @@ const (
 	kekIDFormat    = "20060102T150405Z"
 	kekConflictTry = 5
 )
-
-// ErrKEKUnavailable is returned when the master key cannot be loaded or a
-// required key id is not held. The service fails closed on it (503
-// kek_unavailable); it never generates a replacement key.
-var ErrKEKUnavailable = errors.New("kek_unavailable")
 
 // RecordLister reports whether any owner record exists.
 type RecordLister interface {
@@ -68,6 +63,14 @@ func kekSpan(ctx context.Context, method string) (context.Context, trace.Span) {
 
 func unavailable(reason string) error {
 	return fmt.Errorf("%w: %s", ErrKEKUnavailable, reason)
+}
+
+// failBootstrap records err, which must come from unavailable, on the span and
+// as a kek_unavailable event whose detail is the reason, and returns it.
+func (k *KubernetesKEK) failBootstrap(ctx context.Context, span trace.Span, err error) error {
+	span.RecordError(err)
+	k.audit.KeyEvent(ctx, "kek_unavailable", "", "", strings.TrimPrefix(err.Error(), ErrKEKUnavailable.Error()+": "))
+	return err
 }
 
 // parseKEKSecret validates a Secret and returns its keys and primary id.
@@ -145,7 +148,8 @@ func (k *KubernetesKEK) Load(ctx context.Context) error {
 }
 
 // Bootstrap loads the master keys, creating the Secret only when it is absent
-// and a successful list shows no owner record. Any other state fails closed.
+// and a successful list shows no owner record. Any other state fails closed and
+// emits a kek_unavailable event.
 func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 	ctx, span := kekSpan(ctx, "Bootstrap")
 	defer span.End()
@@ -154,14 +158,11 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 	switch {
 	case err == nil:
 		if _, _, err := k.install(s); err != nil {
-			span.RecordError(err)
-			return err
+			return k.failBootstrap(ctx, span, err)
 		}
 		return nil
 	case !apierrors.IsNotFound(err):
-		err = unavailable("read_failed")
-		span.RecordError(err)
-		return err
+		return k.failBootstrap(ctx, span, unavailable("read_failed"))
 	}
 
 	any, lerr := k.records.AnyRecords(ctx)
@@ -170,17 +171,12 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 		if lerr != nil {
 			reason = "record_list_failed"
 		}
-		k.audit.KeyEvent(ctx, "kek_unavailable", "", "", reason)
-		err := unavailable(reason)
-		span.RecordError(err)
-		return err
+		return k.failBootstrap(ctx, span, unavailable(reason))
 	}
 
 	key, err := newKEKKey()
 	if err != nil {
-		err = unavailable("rand_failed")
-		span.RecordError(err)
-		return err
+		return k.failBootstrap(ctx, span, unavailable("rand_failed"))
 	}
 	id := freshID(nil)
 	_, err = secrets.Create(ctx, &corev1.Secret{
@@ -201,14 +197,11 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 		return nil
 	case apierrors.IsAlreadyExists(err):
 		if _, _, err := k.load(ctx); err != nil {
-			span.RecordError(err)
-			return err
+			return k.failBootstrap(ctx, span, err)
 		}
 		return nil
 	default:
-		err = unavailable("create_failed")
-		span.RecordError(err)
-		return err
+		return k.failBootstrap(ctx, span, unavailable("create_failed"))
 	}
 }
 
@@ -281,12 +274,15 @@ func (k *KubernetesKEK) Unwrap(ctx context.Context, w model.WrappedKey, ownerSub
 	defer span.End()
 	key, ok := k.lookup(w.KEKID)
 	if !ok {
-		if keys, _, err := k.load(ctx); err == nil {
-			key, ok = keys[w.KEKID]
+		keys, _, err := k.load(ctx)
+		if err == nil {
+			if key, ok = keys[w.KEKID]; !ok {
+				err = unavailable("unknown_key_id")
+			}
 		}
-		if !ok {
-			span.RecordError(ErrKEKUnavailable)
-			return nil, ErrKEKUnavailable
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
 		}
 	}
 	dek, err := UnwrapWithKey(key, w.Ciphertext, ownerSub)
@@ -354,7 +350,9 @@ func (k *KubernetesKEK) AddKey(ctx context.Context) (string, error) {
 }
 
 // Retire removes master key id. It refuses the primary and any id that
-// inUse reports records for.
+// inUse reports records for. A write that wrapped its data key under id before
+// a rotation and lands after the count would be lost, so retire only once
+// requests in flight during the rotation have finished.
 func (k *KubernetesKEK) Retire(ctx context.Context, id string, inUse func(ctx context.Context) (map[string]int, error)) error {
 	ctx, span := kekSpan(ctx, "Retire")
 	defer span.End()

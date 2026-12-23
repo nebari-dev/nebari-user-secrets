@@ -332,3 +332,80 @@ func TestDelete(t *testing.T) {
 		t.Fatalf("left: %d", len(l.Items))
 	}
 }
+
+// pages makes List return the given pages in order, linked by continue tokens.
+func pages(cs *fake.Clientset, ps ...[]corev1.Secret) {
+	cs.PrependReactor("list", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		i := 0
+		if c := a.(k8stesting.ListActionImpl).GetListOptions().Continue; c != "" {
+			i, _ = strconv.Atoi(c)
+		}
+		l := &corev1.SecretList{Items: ps[i]}
+		if i+1 < len(ps) {
+			l.Continue = strconv.Itoa(i + 1)
+		}
+		return true, l, nil
+	})
+}
+
+func recordSecret(t *testing.T, sub string) corev1.Secret {
+	t.Helper()
+	b, err := json.Marshal(rec(sub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: model.SecretName(sub), Namespace: ns, Labels: map[string]string{recordLabel: "owner"}},
+		Data:       map[string][]byte{recordKey: b},
+	}
+}
+
+// The master key is created only when AnyRecords says false, and retired only
+// when ListOwners shows no user of it, so neither may miss a record.
+func TestListingNeverMissesRecords(t *testing.T) {
+	a, b := recordSecret(t, "a"), recordSecret(t, "b")
+	bad := corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "us-bad", Namespace: ns, Labels: map[string]string{recordLabel: "owner"}}, Data: map[string][]byte{recordKey: []byte("{")}}
+	tests := []struct {
+		name       string
+		pages      [][]corev1.Secret
+		listErr    error
+		wantAny    bool
+		wantAnyErr bool
+		wantOwners string
+		wantErr    string // substring of the ListOwners error
+	}{
+		{name: "no records", pages: [][]corev1.Secret{nil}},
+		{name: "empty first page", pages: [][]corev1.Secret{nil, {a}}, wantAny: true, wantOwners: "a"},
+		{name: "two pages", pages: [][]corev1.Secret{{b}, {a}}, wantAny: true, wantOwners: "a,b"},
+		{name: "only empty pages", pages: [][]corev1.Secret{nil, nil}},
+		{name: "undecodable record is named", pages: [][]corev1.Secret{{a, bad}}, wantAny: true, wantErr: "us-bad"},
+		{name: "list error", listErr: errors.New("boom"), wantAnyErr: true, wantErr: "list records"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, cs, _ := newStore(t)
+			if tt.listErr != nil {
+				cs.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.listErr
+				})
+			} else {
+				pages(cs, tt.pages...)
+			}
+			got, err := s.AnyRecords(ctx)
+			if got != tt.wantAny || (err != nil) != tt.wantAnyErr {
+				t.Errorf("AnyRecords = %v, %v; want %v, error %v", got, err, tt.wantAny, tt.wantAnyErr)
+			}
+			owners, err := s.ListOwners(ctx)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("ListOwners err = %v, want it to contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || strings.Join(owners, ",") != tt.wantOwners {
+				t.Errorf("ListOwners = %v, %v; want %s", owners, err, tt.wantOwners)
+			}
+		})
+	}
+}

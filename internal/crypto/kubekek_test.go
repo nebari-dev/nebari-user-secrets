@@ -58,6 +58,7 @@ func TestBootstrap(t *testing.T) {
 		name        string
 		existing    *corev1.Secret
 		lister      fakeLister
+		readErr     error
 		alreadyRace bool
 		wantErr     error
 		wantCreated bool
@@ -68,9 +69,10 @@ func TestBootstrap(t *testing.T) {
 		{name: "no secret with records fails closed", lister: fakeLister{any: true}, wantErr: ErrKEKUnavailable, wantEvents: []string{"kek_unavailable"}, wantDetail: "records_exist"},
 		{name: "no secret list error fails closed", lister: fakeLister{err: errors.New("boom")}, wantErr: ErrKEKUnavailable, wantEvents: []string{"kek_unavailable"}, wantDetail: "record_list_failed"},
 		{name: "secret present loads", existing: kekSecret("ka", map[string][]byte{"ka": key32(1)}), lister: fakeLister{any: true}},
-		{name: "present but short key", existing: kekSecret("ka", map[string][]byte{"ka": []byte("short")}), wantErr: ErrKEKUnavailable},
-		{name: "present but primary missing", existing: kekSecret("kb", map[string][]byte{"ka": key32(1)}), wantErr: ErrKEKUnavailable},
-		{name: "present without primary", existing: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: kekSecretName, Namespace: "ns"}, Data: map[string][]byte{"ka": key32(1)}}, wantErr: ErrKEKUnavailable},
+		{name: "present but short key", existing: kekSecret("ka", map[string][]byte{"ka": []byte("short")}), wantErr: ErrKEKUnavailable, wantEvents: []string{"kek_unavailable"}, wantDetail: "invalid_key_entry"},
+		{name: "present but primary missing", existing: kekSecret("kb", map[string][]byte{"ka": key32(1)}), wantErr: ErrKEKUnavailable, wantEvents: []string{"kek_unavailable"}, wantDetail: "primary_missing"},
+		{name: "present without primary", existing: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: kekSecretName, Namespace: "ns"}, Data: map[string][]byte{"ka": key32(1)}}, wantErr: ErrKEKUnavailable, wantEvents: []string{"kek_unavailable"}, wantDetail: "primary_missing"},
+		{name: "secret read error", readErr: errors.New("boom"), wantErr: ErrKEKUnavailable, wantEvents: []string{"kek_unavailable"}, wantDetail: "read_failed"},
 		{name: "create races AlreadyExists", alreadyRace: true},
 	}
 	for _, tc := range tests {
@@ -88,6 +90,11 @@ func TestBootstrap(t *testing.T) {
 				}
 				return false, nil, nil
 			})
+			if tc.readErr != nil {
+				cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.readErr
+				})
+			}
 			au := &fakeAudit{}
 			k := NewKubernetesKEK(cs, "ns", tc.lister, au)
 			err := k.Bootstrap(context.Background())
