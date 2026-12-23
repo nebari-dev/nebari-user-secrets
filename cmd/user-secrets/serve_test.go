@@ -133,6 +133,76 @@ func TestKEKGate(t *testing.T) {
 	}
 }
 
+// The service must not turn ready, or open its gate, before the key is loaded.
+func TestLoadMasterKey(t *testing.T) {
+	fatal := errors.New("no such namespace")
+	tests := []struct {
+		name      string
+		results   []error // of successive boot calls
+		wantErr   error
+		wantReady bool // as soon as loadMasterKey returns
+		wantLater bool // once the retries have run
+	}{
+		{name: "loaded", results: []error{nil}, wantReady: true, wantLater: true},
+		{name: "unavailable, then loaded", results: []error{crypto.ErrKEKUnavailable, crypto.ErrKEKUnavailable, nil},
+			wantLater: true},
+		{name: "any other error stops the start", results: []error{fatal}, wantErr: fatal},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			boot := func(context.Context) error { return tc.results[calls.Add(1)-1] }
+			release, ready := make(chan struct{}), make(chan struct{})
+			sleep := func(context.Context, time.Duration) bool { <-release; return true }
+			err := loadMasterKey(context.Background(), boot, sleep, func() { close(ready) }, discard())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			isReady := false
+			select {
+			case <-ready:
+				isReady = true
+			default:
+			}
+			if isReady != tc.wantReady {
+				t.Fatalf("ready on return = %v, want %v", isReady, tc.wantReady)
+			}
+			close(release)
+			if tc.wantLater {
+				select {
+				case <-ready:
+				case <-time.After(5 * time.Second):
+					t.Fatal("never ready")
+				}
+			}
+			if got := int(calls.Load()); got != len(tc.results) {
+				t.Errorf("boot called %d times, want %d", got, len(tc.results))
+			}
+		})
+	}
+}
+
+// A redirect could lead to an attacker's keys, over plaintext or not.
+func TestJWKSClientRefusesRedirects(t *testing.T) {
+	var followed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/other" {
+			followed.Store(true)
+			return
+		}
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer srv.Close()
+	resp, err := jwksClient().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if followed.Load() || resp.StatusCode != http.StatusFound {
+		t.Fatalf("followed = %v, status %d", followed.Load(), resp.StatusCode)
+	}
+}
+
 func TestRetryBootstrap(t *testing.T) {
 	tests := []struct {
 		name       string

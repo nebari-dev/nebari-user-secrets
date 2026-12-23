@@ -313,6 +313,28 @@ type nopAuditor struct{}
 
 func (nopAuditor) KeyEvent(context.Context, string, string, string, string) {}
 
+// servicePods returns the names of the service's pods that are not terminating.
+func servicePods(t *testing.T) map[string]bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	l, err := kube(t).CoreV1().Pods(serviceNS).List(ctx,
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/name=user-secrets"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, p := range l.Items {
+		if p.DeletionTimestamp == nil {
+			names[p.Name] = true
+		}
+	}
+	if len(names) == 0 {
+		t.Fatal("no service pods found")
+	}
+	return names
+}
+
 // TestDurabilityAcrossRestart: journey 9, a stored value survives a rolling
 // restart and a helm upgrade, and a replica stays ready throughout.
 func TestDurabilityAcrossRestart(t *testing.T) {
@@ -332,8 +354,15 @@ func TestDurabilityAcrossRestart(t *testing.T) {
 	poller := startReadyPoller(t)
 	mustRun(t, time.Minute, "kubectl", "-n", serviceNS, "rollout", "restart", "deployment/user-secrets")
 	mustRun(t, 5*time.Minute, "kubectl", "-n", serviceNS, "rollout", "status", "deployment/user-secrets", "--timeout=280s")
+	restarted := servicePods(t)
+	// A changed pod template, so that the upgrade really replaces the pods.
 	mustRun(t, 6*time.Minute, "helm", "upgrade", releaseName, chartDir, "--namespace", serviceNS,
-		"--reuse-values", "--wait", "--timeout", "5m")
+		"--reuse-values", "--set", "resources.requests.cpu=60m", "--wait", "--timeout", "5m")
+	for name := range servicePods(t) {
+		if restarted[name] {
+			t.Errorf("pod %s is still running after the upgrade: it upgraded nothing", name)
+		}
+	}
 	ps := poller.finish()
 	t.Logf("readiness: %d observations, minimum ready replicas %d, %d failed polls (longest streak %d, last error %v)",
 		ps.samples, ps.minReady, ps.errors, ps.maxStreak, ps.lastErr)

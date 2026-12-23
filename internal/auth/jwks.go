@@ -23,6 +23,11 @@ const (
 	maxJWKSBytes = 1 << 20
 	// fetchTimeout bounds one JWKS fetch regardless of the caller's context.
 	fetchTimeout = 10 * time.Second
+	// keyMaxAge is how old the cached keys may be before a use re-reads them, so
+	// that a key Keycloak removed, perhaps because it was stolen, stops working.
+	keyMaxAge = 5 * time.Minute
+	// keyStaleLimit is how long the cached keys still serve while re-reading fails.
+	keyStaleLimit = time.Hour
 )
 
 var errKeyLookupLimited = errors.New("key lookup limited")
@@ -30,10 +35,10 @@ var errKeyLookupLimited = errors.New("key lookup limited")
 type fetchCall struct{ done chan struct{} }
 
 // JWKSKeySet verifies RS256 signatures against a cached JWKS. A token whose
-// kid is cached never causes a fetch, whether or not its signature is good.
-// Only a kid absent from the cache (or an empty cache) may trigger a fetch,
-// at most once per refetchWindow process-wide; concurrent misses share one
-// fetch. Safe for concurrent use.
+// kid was cached less than keyMaxAge ago never causes a fetch, whether or not its
+// signature is good. An absent kid or an older cache may trigger one, at most
+// once per refetchWindow process-wide; concurrent callers share it. While
+// fetches fail, cached keys serve until keyStaleLimit. Safe for concurrent use.
 type JWKSKeySet struct {
 	url    string
 	client *http.Client
@@ -41,6 +46,7 @@ type JWKSKeySet struct {
 
 	mu        sync.Mutex
 	keys      map[string]jose.JSONWebKey
+	readAt    time.Time // when keys was last read successfully
 	lastFetch time.Time
 	fetched   bool
 	inflight  *fetchCall
@@ -85,11 +91,21 @@ func (k *JWKSKeySet) VerifySignature(ctx context.Context, raw string) ([]byte, e
 	return payload, nil
 }
 
-// lookup returns the cached key for kid, fetching the JWKS when kid is absent
-// and the window allows.
+// cached returns the key for kid if it was read less than maxAge ago. The caller
+// holds mu.
+func (k *JWKSKeySet) cached(kid string, maxAge time.Duration) (jose.JSONWebKey, bool) {
+	if k.now().Sub(k.readAt) >= maxAge {
+		return jose.JSONWebKey{}, false
+	}
+	key, ok := k.keys[kid]
+	return key, ok
+}
+
+// lookup returns the key for kid, fetching the JWKS when kid is absent or the
+// cache is old and the window allows.
 func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, bool, error) {
 	k.mu.Lock()
-	if key, ok := k.keys[kid]; ok {
+	if key, ok := k.cached(kid, keyMaxAge); ok {
 		k.mu.Unlock()
 		return key, true, nil
 	}
@@ -101,13 +117,17 @@ func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, b
 			return jose.JSONWebKey{}, false, ctx.Err()
 		}
 		k.mu.Lock()
-		key, ok := k.keys[kid]
+		key, ok := k.cached(kid, keyStaleLimit)
 		k.mu.Unlock()
 		return key, ok, nil
 	}
 	now := k.now()
 	if k.fetched && now.Sub(k.lastFetch) < refetchWindow {
+		key, ok := k.cached(kid, keyStaleLimit)
 		k.mu.Unlock()
+		if ok {
+			return key, true, nil
+		}
 		return jose.JSONWebKey{}, false, errKeyLookupLimited
 	}
 	call := &fetchCall{done: make(chan struct{})}
@@ -123,13 +143,13 @@ func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, b
 
 	k.mu.Lock()
 	if err == nil {
-		k.keys = keys
+		k.keys, k.readAt = keys, now
 	}
 	k.inflight = nil
-	key, ok := k.keys[kid]
+	key, ok := k.cached(kid, keyStaleLimit)
 	k.mu.Unlock()
 	close(call.done)
-	if err != nil {
+	if err != nil && !ok {
 		return jose.JSONWebKey{}, false, err
 	}
 	return key, ok, nil

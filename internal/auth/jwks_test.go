@@ -131,6 +131,21 @@ func TestJWKSKeySet(t *testing.T) {
 			{token: good(b), hits: 3},
 			{token: good(a), hits: 3},
 		}},
+		{name: "a key Keycloak removed stops working", start: []signer{a}, steps: []step{
+			{token: good(a), hits: 1},
+			{token: good(a), advance: keyMaxAge - time.Second, mutate: func(j *jwksServer) { j.setKeys(b) }, hits: 1},
+			{token: good(a), advance: time.Second, wantErr: true, hits: 2},
+			{token: good(b), hits: 2},
+		}},
+		{name: "keys serve while re-reading fails, up to the limit", start: []signer{a}, steps: []step{
+			{token: good(a), hits: 1},
+			{token: good(a), advance: keyMaxAge, mutate: func(j *jwksServer) { j.code = 500 }, hits: 2},
+			{token: good(a), advance: time.Second, hits: 2}, // inside the refetch window
+			{token: good(a), advance: keyStaleLimit - keyMaxAge - 2*time.Second, hits: 3},
+			{token: good(a), advance: time.Second, wantErr: true, hits: 3},
+			{token: good(a), advance: refetchWindow, wantErr: true, hits: 4},
+			{token: good(a), advance: refetchWindow, mutate: func(j *jwksServer) { j.code = 200 }, hits: 5},
+		}},
 		{name: "empty kid rejected without fetch", start: []signer{a}, steps: []step{
 			{token: func(t *testing.T) string { return a.sign(t, "") }, wantErr: true, hits: 0},
 		}},

@@ -18,6 +18,7 @@ registry:
   creators: {{ .Values.registry.creators | default list | toJson }}
 keycloak:
   jwksURL: {{ .Values.keycloak.jwksURL | quote }}
+  allowPlaintextJWKS: {{ .Values.keycloak.allowPlaintextJWKS | default false }}
   issuers: {{ .Values.keycloak.issuers | toJson }}
   clientID: {{ .Values.keycloak.clientID | quote }}
 tls:

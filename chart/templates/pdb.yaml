@@ -1,3 +1,5 @@
+{{- /* With one replica, minAvailable: 1 would block every node drain. */ -}}
+{{- if gt (int .Values.replicas) 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -10,3 +12,4 @@ spec:
   selector:
     matchLabels:
       {{- include "user-secrets.selectorLabels" . | nindent 6 }}
+{{- end }}

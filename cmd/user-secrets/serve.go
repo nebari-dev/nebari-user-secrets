@@ -84,6 +84,15 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 	}
 }
 
+// jwksClient fetches the signing keys only from the configured URL: a redirect
+// is an error, so nothing can point the service at other keys.
+func jwksClient() *http.Client {
+	return &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -121,7 +130,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	sealer := crypto.NewSealer(kek, rand.Reader)
 	svc := service.NewSecretService(st, sealer, aud, reg, cfg.Limits, time.Now)
 
-	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, &http.Client{Timeout: 10 * time.Second}, time.Now)
+	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, jwksClient(), time.Now)
 	verifier := auth.NewSessionVerifier(keys, cfg.Keycloak.Issuers, cfg.Keycloak.ClientID, time.Now)
 	mgmt := httpapi.NewManagementHandler(verifier, svc, reg, httpapi.StubGuardStatus{}, logger)
 
@@ -143,14 +152,8 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	errc := make(chan error, 2)
 	go func() { errc <- healthSrv.ListenAndServe() }()
 
-	if err := kek.Bootstrap(ctx); err != nil {
-		if !errors.Is(err, crypto.ErrKEKUnavailable) {
-			return fmt.Errorf("master key: %w", err)
-		}
-		logger.Error("master key unavailable, serving 503 and retrying", "error", err.Error())
-		go retryBootstrap(ctx, kek.Bootstrap, sleepCtx, onReady, logger)
-	} else {
-		onReady()
+	if err := loadMasterKey(ctx, kek.Bootstrap, sleepCtx, onReady, logger); err != nil {
+		return err
 	}
 
 	tlsSrv := newHTTPServer(managementAddr, gate)
@@ -185,6 +188,23 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+// loadMasterKey runs boot and calls onReady once it succeeds. While the key is
+// unavailable it retries in the background; any other error is returned.
+func loadMasterKey(ctx context.Context, boot func(context.Context) error,
+	sleep func(context.Context, time.Duration) bool, onReady func(), logger *slog.Logger) error {
+	err := boot(ctx)
+	switch {
+	case err == nil:
+		onReady()
+	case errors.Is(err, crypto.ErrKEKUnavailable):
+		logger.Error("master key unavailable, serving 503 and retrying", "error", err.Error())
+		go retryBootstrap(ctx, boot, sleep, onReady, logger)
+	default:
+		return fmt.Errorf("master key: %w", err)
+	}
+	return nil
 }
 
 // retryBootstrap retries boot with doubling backoff (1 s, capped at 30 s)

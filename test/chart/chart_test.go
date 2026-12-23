@@ -249,6 +249,27 @@ func TestValidateFails(t *testing.T) {
 		{"creator username in service ns", []string{crUser}, "allowSharedNamespace", false},
 		{"empty clientID", []string{"keycloak.clientID="}, "clientID", false},
 		{"empty jwksURL", []string{"keycloak.jwksURL="}, "keycloak.jwksURL is required", false},
+		{"plaintext jwksURL", []string{"keycloak.jwksURL=http://kc.svc/certs"}, "must be an https:// URL", false},
+		{"plaintext jwksURL allowed", []string{"keycloak.jwksURL=http://kc.svc/certs", "keycloak.allowPlaintextJWKS=true"},
+			"", false},
+		{"other scheme never allowed", []string{"keycloak.jwksURL=file:///x", "keycloak.allowPlaintextJWKS=true"},
+			"must be an https:// URL", false},
+		{"mistyped guard mode", []string{"guard.mode=Enforced"}, "guard.mode must be", false},
+		{"unknown exporter", []string{"telemetry.exporter=jaeger"}, "telemetry.exporter must be", false},
+		{"two namespaces in one entry", []string{`registry.creators[0].namespaces[0]=x\,kube-system`},
+			"is not a DNS label", false},
+		{"apps smuggled into a namespace", []string{"registry.creators[0].namespaces[0]=x;apps=dask"},
+			"is not a DNS label", false},
+		{"creator name with a dot", []string{"registry.creators[0].username=system:serviceaccount:a.b:c"},
+			"is not a DNS label", false},
+		{"duplicate creator", []string{"registry.creators[1].username=system:serviceaccount:jupyterhub:hub"}, "twice", false},
+		{"creator with an undefined app", []string{"registry.creators[0].apps[0]=nope"}, "undefined app", false},
+		{"creator without apps", []string{"registry.creators[0].apps=null"}, "at least one namespace and one app", false},
+		{"creator without namespaces", []string{"registry.creators[0].namespaces=null"},
+			"at least one namespace and one app", false},
+		{"duplicate app", []string{"registry.apps[1].id=jupyter"}, "twice", false},
+		{"bad app id", []string{"registry.apps[0].id=Jupyter"}, "not a valid app id", false},
+		{"bad workload", []string{"registry.apps[0].workloads[0].serviceAccount=a.b"}, "is not a DNS label", false},
 		{"no issuers", []string{"keycloak.issuers=null"}, "keycloak.issuers needs", false},
 		{"empty landing namespace", []string{"landing.namespace="}, "landing.namespace is required", false},
 		{"empty landing podSelector", []string{"landing.podSelector=null"}, "landing.podSelector is required", false},
@@ -272,6 +293,18 @@ func TestValidateFails(t *testing.T) {
 				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestPDBOnlyWithSpareReplica(t *testing.T) {
+	for replicas, want := range map[string]bool{"1": false, "2": true} {
+		out, err := helmTemplate(t, "replicas="+replicas)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(out, "kind: PodDisruptionBudget"); got != want {
+			t.Errorf("replicas %s: PodDisruptionBudget rendered = %v, want %v", replicas, got, want)
+		}
 	}
 }
 

@@ -39,7 +39,9 @@ spec:
           args: [serve, --config, /etc/user-secrets/config.yaml]
           env:
             - name: OTEL_EXPORTER
-              value: none
+              value: {{ .Values.telemetry.exporter | quote }}
+            - name: OTEL_ENDPOINT
+              value: {{ .Values.telemetry.endpoint | quote }}
             # Verifies an https keycloak.jwksURL against the cluster CA bundle.
             - name: SSL_CERT_FILE
               value: /etc/nebari/trust/ca-certificates.crt

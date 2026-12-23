@@ -5,8 +5,10 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
+	"strings"
 
 	"sigs.k8s.io/yaml"
 
@@ -33,9 +35,12 @@ type Config struct {
 
 // Keycloak names the realm whose access tokens the management API accepts.
 type Keycloak struct {
-	JWKSURL  string   `json:"jwksURL"`
-	Issuers  []string `json:"issuers"`
-	ClientID string   `json:"clientID"`
+	JWKSURL string `json:"jwksURL"`
+	// AllowPlaintextJWKS accepts an http JWKSURL. Whoever can answer in
+	// Keycloak's place on that path can then sign in as any user.
+	AllowPlaintextJWKS bool     `json:"allowPlaintextJWKS"`
+	Issuers            []string `json:"issuers"`
+	ClientID           string   `json:"clientID"`
 }
 
 // TLS names the serving certificate and key for the management listener.
@@ -87,6 +92,8 @@ func (c *Config) validate() error {
 		return fmt.Errorf("config: namespace is required")
 	case c.Keycloak.JWKSURL == "":
 		return fmt.Errorf("config: keycloak.jwksURL is required")
+	case !c.Keycloak.validJWKSURL():
+		return fmt.Errorf("config: keycloak.jwksURL must be an https URL (or http with keycloak.allowPlaintextJWKS)")
 	case len(c.Keycloak.Issuers) == 0 || slices.Contains(c.Keycloak.Issuers, ""):
 		return fmt.Errorf("config: keycloak.issuers needs at least one entry and no empty entries")
 	case c.Keycloak.ClientID == "":
@@ -99,11 +106,19 @@ func (c *Config) validate() error {
 	return nil
 }
 
+func (k Keycloak) validJWKSURL() bool {
+	u, err := url.Parse(k.JWKSURL)
+	return err == nil && u.Host != "" && (u.Scheme == "https" || (u.Scheme == "http" && k.AllowPlaintextJWKS))
+}
+
 // Warnings lists conditions the operator should see in the startup log.
 func (c *Config) Warnings() []string {
 	var w []string
 	if c.Guard.Mode == GuardUnverified {
 		w = append(w, "guard.mode is unverified: secrets are delivered without a verified policy guard")
+	}
+	if strings.HasPrefix(strings.ToLower(c.Keycloak.JWKSURL), "http:") {
+		w = append(w, "keycloak.jwksURL is plaintext http: whoever can answer in Keycloak's place can sign in as any user")
 	}
 	return w
 }
