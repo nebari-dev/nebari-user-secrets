@@ -2,6 +2,7 @@ package main
 
 import (
 	"net"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,31 +20,52 @@ const drainTimeout = 10 * time.Second
 type drainListener struct {
 	net.Listener
 	timeout time.Duration
+	// closed is set when the server stops: its connections then close at once,
+	// because http.Server.Shutdown closes idle ones one after the other.
+	closed atomic.Bool
+}
+
+// Close implements net.Listener.
+func (l *drainListener) Close() error {
+	l.closed.Store(true)
+	return l.Listener.Close()
 }
 
 // Accept implements net.Listener.
-func (l drainListener) Accept() (net.Conn, error) {
+func (l *drainListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
 	if t, ok := c.(*net.TCPConn); ok {
-		return &drainConn{TCPConn: t, timeout: l.timeout}, nil
+		return &drainConn{TCPConn: t, listener: l}, nil
 	}
 	return c, nil
 }
 
 type drainConn struct {
 	*net.TCPConn
-	timeout time.Duration
+	listener *drainListener
+	failed   atomic.Bool // a write failed, so the client has had its time
+}
+
+func (c *drainConn) Write(b []byte) (int, error) {
+	n, err := c.TCPConn.Write(b)
+	if err != nil {
+		c.failed.Store(true)
+	}
+	return n, err
 }
 
 // Close waits for the client. net/http closes a connection from its own goroutine,
-// so this holds up no other.
+// except while it shuts down.
 func (c *drainConn) Close() error {
-	end := time.Now().Add(c.timeout)
+	if c.listener.closed.Load() {
+		return c.TCPConn.Close()
+	}
+	end := time.Now().Add(c.listener.timeout)
 	for wait := time.Millisecond; unsent(c.TCPConn) > 0; wait = min(2*wait, 100*time.Millisecond) {
-		if time.Now().After(end) {
+		if c.failed.Load() || time.Now().After(end) {
 			_ = c.SetLinger(0) // reset, which drops the data
 			break
 		}

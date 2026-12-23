@@ -71,6 +71,9 @@ registry.Load refuses. */ -}}
 {{- if and (not (hasPrefix "https://" .Values.keycloak.jwksURL)) (not (and .Values.keycloak.allowPlaintextJWKS (hasPrefix "http://" .Values.keycloak.jwksURL))) -}}
   {{- fail "keycloak.jwksURL must be an https:// URL; plaintext http:// needs keycloak.allowPlaintextJWKS: true, and lets whoever can answer in Keycloak's place sign in as any user" -}}
 {{- end -}}
+{{- if and .Values.goMemLimit (not (regexMatch "^[0-9]+(B|KiB|MiB|GiB)$" (toString .Values.goMemLimit))) -}}
+  {{- fail (printf "goMemLimit %q must look like 400MiB (Go does not start with a Kubernetes quantity such as 400Mi)" (toString .Values.goMemLimit)) -}}
+{{- end -}}
 {{- if not (has .Values.guard.mode (list "enforced" "unverified")) -}}
   {{- fail (printf "guard.mode must be enforced or unverified, not %q" .Values.guard.mode) -}}
 {{- end -}}

@@ -241,6 +241,12 @@ type cutWriter struct{ *httptest.ResponseRecorder }
 
 func (cutWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
+// goneWriter takes the body and fails to send it, like a small one buffered for a
+// client that is gone.
+type goneWriter struct{ *httptest.ResponseRecorder }
+
+func (goneWriter) FlushError() error { return io.ErrClosedPipe }
+
 func TestResolveCutOffIsNotADelivery(t *testing.T) {
 	tests := []struct {
 		name string
@@ -249,6 +255,7 @@ func TestResolveCutOffIsNotADelivery(t *testing.T) {
 	}{
 		{name: "delivered", w: httptest.NewRecorder(), want: 1},
 		{name: "cut off", w: cutWriter{httptest.NewRecorder()}, want: 0},
+		{name: "client gone", w: goneWriter{httptest.NewRecorder()}, want: 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

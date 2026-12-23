@@ -441,6 +441,8 @@ func TestValidateFails(t *testing.T) {
 		{"kubernetes section removed", []string{"kubernetes=null"}, badQPS, false},
 		{"kubernetes burst zero", []string{"kubernetes.burst=0"}, badBurst, false},
 		{"kubernetes burst fractional", []string{"kubernetes.burst=60.5"}, badBurst, false},
+		{"memory goal as a Kubernetes quantity", []string{"goMemLimit=400Mi"}, "must look like 400MiB", false},
+		{"no memory goal", []string{"goMemLimit="}, "", false},
 		{"kubernetes burst below qps", []string{"kubernetes.burst=40"}, burstBelowQPS, false},
 	}
 	for _, tc := range tests {

@@ -63,7 +63,7 @@ func (s *apiServers) serve(management, resolve net.Listener, errc chan<- error) 
 // maxResolveConns in all, each counted until its client has taken all data or drain
 // has passed.
 func limitResolve(ln net.Listener, drain time.Duration, log *slog.Logger) net.Listener {
-	all := netutil.LimitListener(drainListener{ln, drain}, maxResolveConns)
+	all := netutil.LimitListener(&drainListener{Listener: ln, timeout: drain}, maxResolveConns)
 	return newPerSourceListener(all, httpapi.MaxPerSource, log)
 }
 

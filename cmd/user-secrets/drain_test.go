@@ -17,11 +17,15 @@ func TestDrainListener(t *testing.T) {
 		client func(c *net.TCPConn)
 		min    time.Duration // Close takes at least this
 		max    time.Duration
+		failed bool // a write has timed out
+		stop   bool // the server is shutting down
 	}{
 		{name: "reads all", client: func(c *net.TCPConn) { _, _ = io.Copy(io.Discard, c) }, max: timeout},
 		{name: "never reads", client: func(*net.TCPConn) {}, min: timeout, max: 10 * timeout},
 		{name: "half closes, never reads", client: func(c *net.TCPConn) { _ = c.CloseWrite() },
 			min: timeout, max: 10 * timeout},
+		{name: "never reads, write timed out", client: func(*net.TCPConn) {}, failed: true, max: timeout},
+		{name: "never reads, shutting down", client: func(*net.TCPConn) {}, stop: true, max: timeout},
 		{name: "resets", client: func(c *net.TCPConn) { _ = c.SetLinger(0); _ = c.Close() }, max: timeout},
 	}
 	for _, tt := range tests {
@@ -45,10 +49,17 @@ func TestDrainListener(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Fill the buffers until the client has to read.
+			// More than the client's buffer takes, and less than the server's.
 			_ = c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			for err == nil {
+			_, err = c.Write(make([]byte, 256<<10))
+			for tt.failed && err == nil {
 				_, err = c.Write(make([]byte, 64<<10))
+			}
+			if (err != nil) != tt.failed {
+				t.Fatalf("write ended with %v", err)
+			}
+			if tt.stop {
+				_ = ln.Close()
 			}
 			go tt.client(client)
 			time.Sleep(50 * time.Millisecond)

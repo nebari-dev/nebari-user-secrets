@@ -179,6 +179,9 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 	err = writeSized(w, http.StatusOK, "", struct {
 		Secrets []resolvedJSON `json:"secrets"`
 	}{out})
+	if err == nil {
+		err = http.NewResponseController(w).Flush() // a small body has only been buffered so far
+	}
 	charge(ctx, len(out)/secretsPerPace)
 	if err != nil {
 		return // cut off: not a delivery to report to the user
