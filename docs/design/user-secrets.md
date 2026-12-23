@@ -8,7 +8,7 @@
 | **Deployed by** | NIC, as foundational software (ADR-0022, proposed in [nebari-dev/nebari-infrastructure-core#764](https://github.com/nebari-dev/nebari-infrastructure-core/pull/764)) |
 | **Reference consumers** | `nebari-dev/data-science-pack` (JupyterHub, jhub-apps), `nebari-dev/dask-gateway-pack` (Dask) |
 | **Secrets screens** | The Nebari landing page, through this service's management API ([nebari-dev/nebari-landing#236](https://github.com/nebari-dev/nebari-landing/issues/236)) |
-| **Requires** | NIC's always-on cluster CA and trust bundle (`nebari-ca-issuer`, `nebari-trust-bundle`), proposed in [nebari-dev/nebari-infrastructure-core#787](https://github.com/nebari-dev/nebari-infrastructure-core/pull/787) (stacked on #776) |
+| **Requires** | NIC's always-on cluster CA and trust bundle (`nebari-ca-issuer`, `nebari-trust-bundle`), from [nebari-dev/nebari-infrastructure-core#787](https://github.com/nebari-dev/nebari-infrastructure-core/pull/787) (merged 2026-11-23, on top of #776) |
 | **Supersedes** | `nebari-dev/external-auth-pack` (experimental) |
 | **Detailed spec** | [`docs/design/user-secrets-spec.md`](user-secrets-spec.md) (types, signatures, layout, test seams, journeys) |
 
@@ -48,6 +48,8 @@ The hard part is not storing secrets. It is knowing, inside the cluster, which u
 The design protects secrets from **other users**. Platform admins may see values, since they can read the master key and the store's Kubernetes Secrets, and exec into pods. Encryption keeps values out of anything that holds the owner records without the master key, such as an export or backup of the records, and lets a deleted user's values be destroyed by deleting their key. For the first release, JupyterHub admins are also accepted as able to see values, because their role can open and share any server.
 
 **Whoever can write Secrets in the service namespace is trusted like an admin.** Encryption stops someone who can only change the owner records from reading a stored value or moving one between users, but not from doing harm. Some kinds of write access also reveal what they touch: a `patch` returns the whole object, so whoever may patch `user-secrets-kek` can read the master keys. Which app a secret is bound to, and under which name, is stored in clear and not authenticated, so a writer could deliver a user's secret to another of that user's apps, or under another secret's name. They could put back an old copy of a record, which undoes a rotation or a delete. They could add a master key they know and make it primary, which exposes values written afterwards. Only the service account and platform admins should have that access.
+
+**The same goes for whoever can write ConfigMaps in the service namespace.** `user-secrets-config` names the server whose keys sign users' tokens, so a writer could point it at their own and, after a pod restart, sign in as any user. `user-secrets-creators` decides who may create pods for other users, and changes to it take effect at once.
 
 **Sharing a server shares what that server can reach.** A user who shares a notebook server shares its secret files and environment, including the owner's JupyterHub token, with which a sharee can start Dask clusters as the owner and read the owner's Dask secrets. The landing page says so next to every Dask binding, and data-science-pack's share dialog says so next to sharing; narrowing this is a follow-up.
 
@@ -367,7 +369,7 @@ The admission policies have a case matrix (`test/policy/run.sh`) that runs again
 
 ## Open questions
 
-1. That nebari-infrastructure-core#787 merges before this ships, and the upgrade path for clusters created before it.
+1. The upgrade path for clusters created before nebari-infrastructure-core#787 (merged 2026-11-23). A `selfsigned` cluster created between #776 and #787 has a root CA that cannot vouch for in-cluster Service names and needs it reissued before this service is installed.
 2. The pod-manifest golden-file harnesses for data-science-pack and dask-gateway-pack, which neither repo has today.
 3. `fsGroup` behaviour of `emptyDir` volumes with the init container's user, and the built binary's size.
 4. That the injector's patch passes Pod Security `restricted` and survives reinvocation alongside the other mutating webhooks on a NIC cluster, and which source the service's NetworkPolicy must admit for API server calls to the webhook port.

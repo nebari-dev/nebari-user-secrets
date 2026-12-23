@@ -1,0 +1,27 @@
+# Management port (8444) from the landing frontend pods only. The resolve and
+# injector ports are added with their servers in later slices.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: user-secrets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "user-secrets.labels" . | nindent 4 }}
+spec:
+  # Not by release: this object's name is fixed, so rendering a renamed release
+  # over it would otherwise leave the pods that still run without any policy.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: user-secrets
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.landing.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.landing.podSelector | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8444
