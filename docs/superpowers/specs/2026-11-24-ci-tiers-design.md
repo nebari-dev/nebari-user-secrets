@@ -106,8 +106,8 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J12.2 | F4 | On kind: guard fail-closed, `verifiedSince` moves, resolve refused while unverified and for predating pods | 2 | covered |
 | J13.1 | F3 | Byte-for-byte values in a test-consumer pod | 2 | covered |
 | J13.2 | F3 | Byte-for-byte in notebook and Dask pods | 3 | not-covered: pack integrations not released |
-| J14.1 | F8 | New consumer by values only, on kind | 2 | planned: Slice 10 |
-| J14.2 | F8 | New consumer pack installed by Argo CD on real Nebari resolves its secrets | 3 | planned: Slice 10 |
+| J14.1 | F8 | New consumer by values only, on kind | 2 | covered |
+| J14.2 | F8 | New consumer pack installed by Argo CD on real Nebari resolves its secrets | 3 | planned: Slice 11 (Task 36) |
 | J15.1 | F9 | Missing ConfigMap and unannotated pods, policy matrix | 2 (policy matrix) | covered |
 | J15.2 | F9 | dsp and dask-gateway-pack golden files | - | not-covered: lives in those repos |
 | J16.1 | F3 | Dask keeps scaling after the session ends | - | not-covered: dask-gateway-pack integration not released |
@@ -121,8 +121,8 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J20.2 | F6 | On kind: records hold no plaintext; a swapped entry fails resolve with `decrypt_failed` | 2 (e2e and integration) | covered |
 | J21.1 | F6 | On kind: KEK rotation rewraps every record; a missing KEK fails closed | 2 (integration) | covered |
 | J21.2 | F6 | KEK rotation while pods start, every start gets its secrets | 2 | planned: Slice 11 |
-| J22.1 | F8 | Injector and failure modes on kind | 2 | planned: Slice 10 |
-| J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 10 |
+| J22.1 | F8 | Injector and failure modes on kind | 2 | covered |
+| J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 11 (Task 36) |
 | P2.1 | F4, F11 | Platform check: the service is ready under its policies and its certificate chains to the cluster CA, on kind | 2 | covered |
 | P3.1 | F4, F11 | Platform check: the chart converges through Argo CD on real NIC, with its certificate issued by `nebari-ca-issuer` and trusted through the bundle | 3 | planned: Slice 8 (covered once the proof run passes) |
 

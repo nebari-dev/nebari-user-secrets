@@ -54,6 +54,8 @@ spec:
               containerPort: 8443
             - name: management
               containerPort: 8444
+            - name: injector
+              containerPort: 9443
             - name: health
               containerPort: 8080
           livenessProbe:

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -390,7 +391,7 @@ func TestNewHTTPServerBounds(t *testing.T) {
 	}
 }
 
-// TestTLSServerProtocols: a client that tries HTTP/2 gets HTTP/1.1 from both
+// TestTLSServerProtocols: a client that tries HTTP/2 gets HTTP/1.1 from all
 // servers. The per-source connection limit relies on that.
 func TestTLSServerProtocols(t *testing.T) {
 	dir := t.TempDir()
@@ -402,6 +403,7 @@ func TestTLSServerProtocols(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mgmt := func() *http.Server { return newTLSServer(managementAddr, ok, certs.GetCertificate, discard()) }
 	resolve := func() *http.Server { return newTLSServer(resolveAddr, ok, certs.GetCertificate, discard()) }
+	webhook := func() *http.Server { return newTLSServer(webhookAddr, ok, certs.GetCertificate, discard()) }
 	tests := []struct {
 		name      string
 		build     func() *http.Server
@@ -409,6 +411,7 @@ func TestTLSServerProtocols(t *testing.T) {
 	}{
 		{name: "management is HTTP/1.1 only", build: mgmt, wantProto: "HTTP/1.1"},
 		{name: "resolve is HTTP/1.1 only", build: resolve, wantProto: "HTTP/1.1"},
+		{name: "injector webhook is HTTP/1.1 only", build: webhook, wantProto: "HTTP/1.1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -431,6 +434,154 @@ func TestTLSServerProtocols(t *testing.T) {
 			_ = resp.Body.Close()
 			if resp.Proto != tt.wantProto {
 				t.Fatalf("proto %s, want %s", resp.Proto, tt.wantProto)
+			}
+		})
+	}
+}
+
+// TestServeTLSLimited: the webhook and management servers accept at most their cap of
+// connections at once. A connection past the cap is not accepted (its TLS
+// handshake does not finish) until a held connection closes.
+func TestServeTLSLimited(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writePair(t, dir, "user-secrets", time.Now())
+	certs, err := newCertReloader(certPath, keyPath, discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mgmt := func() *http.Server { return newTLSServer(managementAddr, ok, certs.GetCertificate, discard()) }
+	webhook := func() *http.Server { return newTLSServer(webhookAddr, ok, certs.GetCertificate, discard()) }
+	tests := []struct {
+		name  string
+		build func() *http.Server
+		max   int
+	}{
+		{name: "injector webhook", build: webhook, max: 2},
+		{name: "management", build: mgmt, max: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := tt.build()
+			go func() { _ = serveTLSLimited(srv, ln, tt.max) }()
+			defer func() { _ = srv.Close() }()
+			dial := func(wait time.Duration) (*tls.Conn, error) {
+				c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+				if err != nil {
+					return nil, err
+				}
+				cfg := &tls.Config{
+					InsecureSkipVerify: true, //nolint:gosec // test-only self-signed certificate without SANs
+					MinVersion:         tls.VersionTLS12,
+					NextProtos:         []string{"http/1.1"},
+				}
+				tc := tls.Client(c, cfg)
+				_ = tc.SetDeadline(time.Now().Add(wait))
+				if err := tc.Handshake(); err != nil {
+					_ = c.Close()
+					return nil, err
+				}
+				_ = tc.SetDeadline(time.Time{})
+				return tc, nil
+			}
+			held := make([]*tls.Conn, 0, tt.max)
+			for i := range tt.max {
+				c, err := dial(5 * time.Second)
+				if err != nil {
+					t.Fatalf("connection %d of %d: %v", i+1, tt.max, err)
+				}
+				held = append(held, c)
+			}
+			defer func() {
+				for _, c := range held {
+					_ = c.Close()
+				}
+			}()
+			if c, err := dial(300 * time.Millisecond); err == nil {
+				_ = c.Close()
+				t.Fatalf("connection %d was accepted past the cap of %d", tt.max+1, tt.max)
+			}
+			_ = held[0].Close()
+			held = held[1:]
+			c, err := dial(5 * time.Second)
+			if err != nil {
+				t.Fatalf("connection after one closed: %v", err)
+			}
+			_ = c.Close()
+		})
+	}
+}
+
+// TestNewInjector: the injector takes its init image, resolve URL and token
+// lifetime from the service config, and a config it cannot inject with is
+// refused at startup.
+func TestNewInjector(t *testing.T) {
+	const (
+		img = "ghcr.io/nebari-dev/nebari-user-secrets:v1"
+		url = "https://user-secrets.us-system.svc:8443/api/v1/resolve"
+	)
+	tests := []struct {
+		name    string
+		cfg     config.Config
+		wantErr bool
+	}{
+		{name: "from the config", cfg: config.Config{InitImage: img, ResolveURL: url, InitTokenSeconds: 900}},
+		{name: "no init image", cfg: config.Config{ResolveURL: url, InitTokenSeconds: 600}, wantErr: true},
+		{name: "no resolve URL", cfg: config.Config{InitImage: img, InitTokenSeconds: 600}, wantErr: true},
+		{name: "token lifetime below 600", wantErr: true,
+			cfg: config.Config{InitImage: img, ResolveURL: url, InitTokenSeconds: 599}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inj, err := newInjector(&tt.cfg)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"nebari.dev/user-secrets": "true"}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "busybox"}}},
+			}
+			out, err := inj.Mutate(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var initC *corev1.Container
+			for i := range out.Spec.InitContainers {
+				if out.Spec.InitContainers[i].Name == "user-secrets-init" {
+					initC = &out.Spec.InitContainers[i]
+				}
+			}
+			if initC == nil {
+				t.Fatal("no user-secrets-init container")
+			}
+			if initC.Image != img {
+				t.Errorf("image = %q, want %q", initC.Image, img)
+			}
+			if !strings.Contains(strings.Join(initC.Args, " "), "--url "+url) {
+				t.Errorf("args = %q, want --url %s", initC.Args, url)
+			}
+			var secs int64
+			for _, v := range out.Spec.Volumes {
+				if v.Name == "user-secrets-token" && v.Projected != nil {
+					for _, src := range v.Projected.Sources {
+						if src.ServiceAccountToken != nil && src.ServiceAccountToken.ExpirationSeconds != nil {
+							secs = *src.ServiceAccountToken.ExpirationSeconds
+						}
+					}
+				}
+			}
+			if secs != tt.cfg.InitTokenSeconds {
+				t.Errorf("token expirationSeconds = %d, want %d", secs, tt.cfg.InitTokenSeconds)
 			}
 		})
 	}

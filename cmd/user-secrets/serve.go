@@ -19,14 +19,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
+	"golang.org/x/net/netutil"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/audit"
 	"github.com/nebari-dev/nebari-user-secrets/internal/auth"
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
 	"github.com/nebari-dev/nebari-user-secrets/internal/crypto"
 	"github.com/nebari-dev/nebari-user-secrets/internal/guard"
+	"github.com/nebari-dev/nebari-user-secrets/internal/httpapi"
+	"github.com/nebari-dev/nebari-user-secrets/internal/inject"
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	"github.com/nebari-dev/nebari-user-secrets/internal/podidentity"
 	"github.com/nebari-dev/nebari-user-secrets/internal/registry"
@@ -38,6 +43,7 @@ import (
 const (
 	resolveAddr    = ":8443"
 	managementAddr = ":8444"
+	webhookAddr    = ":9443"
 	healthAddr     = ":8080"
 	maxBackoff     = 30 * time.Second
 	// guardGrace is how long an unknown guard state keeps allowing delivery
@@ -104,6 +110,37 @@ func jwksClient() *http.Client {
 	}
 }
 
+// Connection caps for the webhook and management ports; limitResolve has the
+// resolve port's. A connection held open with an
+// unfinished request header of up to 16 KiB costs the server at most about
+// 93 KiB (measured with Go 1.26, the client in another process), so each cap
+// keeps one port's idle connections under 12 MiB. Connections past the cap
+// wait in the kernel's listen backlog until a held one closes (the 10 s
+// header timeout closes a connection that never finishes a request header,
+// and the 120 s idle timeout one kept alive after a request), so a flood on
+// one port delays that port's clients but cannot exhaust the service's
+// memory.
+const (
+	maxWebhookConns    = 128
+	maxManagementConns = 128
+)
+
+// serveTLSLimited serves srv over TLS on ln, accepting at most n connections
+// at once.
+func serveTLSLimited(srv *http.Server, ln net.Listener, n int) error {
+	return srv.ServeTLS(netutil.LimitListener(ln, n), "", "")
+}
+
+// listenAndServeTLSLimited listens on srv.Addr and serves it with
+// serveTLSLimited.
+func listenAndServeTLSLimited(srv *http.Server, n int) error {
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	return serveTLSLimited(srv, ln, n)
+}
+
 // certGetter supplies the serving certificate (certReloader.GetCertificate).
 type certGetter func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
@@ -119,6 +156,10 @@ func newTLSServer(addr string, h http.Handler, getCert certGetter, logger *slog.
 const shutdownTimeout = 28 * time.Second
 
 func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
+	// controller-runtime's admission package logs through its own logger;
+	// without one it prints a stack trace to stderr. Its lines are not needed:
+	// the webhook handler logs every outcome itself.
+	ctrllog.SetLogger(logr.Discard())
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
@@ -158,6 +199,10 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	inj, err := newInjector(cfg)
+	if err != nil {
+		return err
+	}
 	certs, err := newCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile, logger)
 	if err != nil {
 		return err
@@ -171,7 +216,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	// Health first, so a slow API server during bootstrap still leaves the
 	// pod with /healthz; /readyz stays 503 until the master key is loaded.
 	healthSrv := newHTTPServer(healthAddr, healthHandler(&apis.opened), logger)
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	go func() { errc <- healthSrv.ListenAndServe() }()
 	// The guard runs in the background from here on: its informers and probes
 	// never delay the health server or the master-key bootstrap.
@@ -189,8 +234,14 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// The injector needs neither the master key nor the guard, so it is not
+	// gated: a pod injected while either is unavailable simply fails to
+	// resolve.
+	webhookSrv := newTLSServer(webhookAddr, httpapi.NewWebhookHandler(inj, logger), certs.GetCertificate, logger)
+	go func() { errc <- listenAndServeTLSLimited(webhookSrv, maxWebhookConns) }()
 	apis.serve(managementLn, resolveLn, errc)
-	logger.Info("serving", "resolve", resolveAddr, "management", managementAddr, "health", healthAddr)
+	logger.Info("serving", "resolve", resolveAddr, "management", managementAddr, "injector", webhookAddr,
+		"health", healthAddr)
 
 	var serveErr error
 	select {
@@ -199,11 +250,22 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	}
 	sc, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	shutdownAll(sc, apis.resolve, apis.management, healthSrv)
+	shutdownAll(sc, webhookSrv, apis.resolve, apis.management, healthSrv)
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return serveErr
 	}
 	return nil
+}
+
+// newInjector returns the injector for the service config, or an error when
+// it could not inject (no init image or resolve URL, or a token lifetime the
+// API server rejects).
+func newInjector(cfg *config.Config) (*inject.Injector, error) {
+	ic := inject.Config{InitImage: cfg.InitImage, ResolveURL: cfg.ResolveURL, TokenSeconds: cfg.InitTokenSeconds}
+	if err := ic.Validate(); err != nil {
+		return nil, fmt.Errorf("injector config: %w", err)
+	}
+	return inject.NewInjector(ic), nil
 }
 
 // clientsets are the service's Kubernetes clients, each with its own rate

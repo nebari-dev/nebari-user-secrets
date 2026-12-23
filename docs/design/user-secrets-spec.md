@@ -238,7 +238,7 @@ No `namespaceSelector`: policy B already limits labelled pods to registered name
 
 **Rules.**
 
-- It never denies; every response is `allowed: true`, with a JSON patch or none. Admission decisions stay with policies A and B, which run after it.
+- It never denies; every admission response is `allowed: true`, with a JSON patch or none. A pod it cannot handle gets `503` instead, so the `failurePolicy` decides as for an unreachable injector. Admission decisions stay with policies A and B, which run after it.
 - It never writes a value, never changes the ServiceAccount, labels or annotations, and never reads the owner records.
 - Volume and container names starting with `user-secrets-` are reserved: an existing one is replaced, so a pod cannot pre-seed a volume the init container trusts.
 - It is idempotent: a reinvocation that finds its pieces in place returns no patch, and one that finds a container added by a later webhook mounts the files into it only if it is a named workload container.
@@ -246,7 +246,7 @@ No `namespaceSelector`: policy B already limits labelled pods to registered name
 
 **Failure.** When the injector is unreachable, a `soft` pod starts without any delivery piece: no files, no `.status`, no wrapper. A missing `.status` is therefore the user-visible sign of an injection failure, and the landing page's help text says so; admins see it in the API server's admission webhook metrics. A `strict` pod is refused at creation and the creator gets the API error: KubeSpawner reports a spawn failure; how the dask-gateway controller handles a refused pod is a planning verification.
 
-**Network.** The API server must reach `:9443`; its source address depends on the cluster (control-plane nodes, or a managed control plane outside the pod network), so the service's NetworkPolicy admits `:9443` from any source. The port serves only patches and carries no values.
+**Network.** The API server must reach `:9443`; its source address depends on the cluster (control-plane nodes, or a managed control plane outside the pod network), so the service's NetworkPolicy admits `:9443` from any source. The port serves only patches and carries no values. Accepted trade-off (decided 2026-11-26): anything that can reach `:9443`, and any pod creator through the API server, can keep the injector busy so it answers `503`; while it does, every labelled `strict` pod is refused and every `soft` pod starts without delivery, exactly as during an injector outage. The service bounds the webhook's memory (request size, concurrent requests, pod shape, `GOMEMLIMIT`), so resolve and the management API stay up. A chart value can narrow the sources allowed on `:9443` where the API server's address is known.
 
 ## Consumer contract (pack-independent)
 
