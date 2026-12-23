@@ -6,7 +6,7 @@ The proposal ([NIC ADR-0022](https://github.com/nebari-dev/nebari-infrastructure
 
 ## Status
 
-Design under review. There is no service code yet.
+In development. There is no running service yet.
 
 - [Design](docs/design/user-secrets.md): the architecture, the threat model and the alternatives considered. Start here.
 - [Detailed spec](docs/design/user-secrets-spec.md): types, method signatures, program layout, test seams and the journeys that define done.
