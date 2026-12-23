@@ -9,6 +9,8 @@ replicas: 2
 # Apps that may receive secrets and the identities allowed to act for them.
 # Same shape as the Go registry.Config:
 #   apps:     [{id, workloads: [{namespace, serviceAccount}]}]
+#             Each workload namespace must exist before the install or upgrade: the
+#             chart creates a Role there.
 #   creators: [{username: system:serviceaccount:<ns>:<name>, namespaces: [..], apps: [..]}]
 # creators is also rendered into the ConfigMap user-secrets-creators, which the
 # cluster admission policy reads.
@@ -42,6 +44,16 @@ guard:
   # this namespace is then trusted with every user's secrets.
   allowSharedNamespace: false
 
+# Client-side rate limit of the service's Kubernetes clients. Deliveries (pod
+# verification, records, master key) and the management API have one client each
+# with this limit, so management calls cannot delay deliveries. In each, one token
+# bucket is shared by all API groups. qps must be greater than 0 and burst a whole number
+# of at least 1 and at least qps. The policy guard has its own client with
+# client-go's defaults, so resolve traffic never delays its probes.
+kubernetes:
+  qps: 50
+  burst: 100
+
 # Optional overrides of the built-in limits (0 or unset keeps the default):
 # MaxSecrets (50), MaxValueBytes (32768), MaxRecordBytes (524288).
 limits: {}
@@ -52,9 +64,16 @@ telemetry:
   exporter: none
   endpoint: ""
 
+# GOMEMLIMIT of the service: Go collects garbage harder as it gets near this. Keep
+# it below resources.limits.memory, with room for the kernel's network buffers,
+# which count towards that limit. Empty sets none.
+goMemLimit: 400MiB
+
+# 200 pods that each request a full record and do not read it took about 225 MB,
+# plus those buffers.
 resources:
   requests:
     cpu: 50m
     memory: 64Mi
   limits:
-    memory: 256Mi
+    memory: 512Mi

@@ -71,6 +71,9 @@ registry.Load refuses. */ -}}
 {{- if and (not (hasPrefix "https://" .Values.keycloak.jwksURL)) (not (and .Values.keycloak.allowPlaintextJWKS (hasPrefix "http://" .Values.keycloak.jwksURL))) -}}
   {{- fail "keycloak.jwksURL must be an https:// URL; plaintext http:// needs keycloak.allowPlaintextJWKS: true, and lets whoever can answer in Keycloak's place sign in as any user" -}}
 {{- end -}}
+{{- if and .Values.goMemLimit (not (regexMatch "^[0-9]+(B|KiB|MiB|GiB)$" (toString .Values.goMemLimit))) -}}
+  {{- fail (printf "goMemLimit %q must look like 400MiB (Go does not start with a Kubernetes quantity such as 400Mi)" (toString .Values.goMemLimit)) -}}
+{{- end -}}
 {{- if not (has .Values.guard.mode (list "enforced" "unverified")) -}}
   {{- fail (printf "guard.mode must be enforced or unverified, not %q" .Values.guard.mode) -}}
 {{- end -}}
@@ -85,4 +88,16 @@ registry.Load refuses. */ -}}
 {{- end -}}
 {{- if not .Values.landing.podSelector -}}
   {{- fail "landing.podSelector is required: an empty selector would admit every pod in the landing namespace" -}}
+{{- end -}}
+{{- $k := .Values.kubernetes | default dict -}}
+{{- $qps := $k.qps | default 0 | float64 -}}
+{{- $burst := $k.burst | default 0 | float64 -}}
+{{- if le $qps 0.0 -}}
+  {{- fail "kubernetes.qps must be a number greater than 0" -}}
+{{- end -}}
+{{- if or (lt $burst 1.0) (ne $burst (float64 (int64 $burst))) -}}
+  {{- fail "kubernetes.burst must be a whole number of at least 1" -}}
+{{- end -}}
+{{- if lt $burst $qps -}}
+  {{- fail "kubernetes.burst must be at least kubernetes.qps" -}}
 {{- end -}}

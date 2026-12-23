@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,8 +27,8 @@ import (
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
 	"github.com/nebari-dev/nebari-user-secrets/internal/crypto"
 	"github.com/nebari-dev/nebari-user-secrets/internal/guard"
-	"github.com/nebari-dev/nebari-user-secrets/internal/httpapi"
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
+	"github.com/nebari-dev/nebari-user-secrets/internal/podidentity"
 	"github.com/nebari-dev/nebari-user-secrets/internal/registry"
 	"github.com/nebari-dev/nebari-user-secrets/internal/service"
 	"github.com/nebari-dev/nebari-user-secrets/internal/store"
@@ -35,6 +36,7 @@ import (
 )
 
 const (
+	resolveAddr    = ":8443"
 	managementAddr = ":8444"
 	healthAddr     = ":8080"
 	maxBackoff     = 30 * time.Second
@@ -79,7 +81,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 // newHTTPServer returns a server with bounded headers and timeouts. The header
 // cap (16 KiB) bounds a bearer token before anything parses it. HTTP/2 is off:
 // one connection could hold 250 request bodies in memory at once.
-func newHTTPServer(addr string, h http.Handler) *http.Server {
+func newHTTPServer(addr string, h http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
@@ -88,6 +90,7 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          newServerErrorLog(logger),
 		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 	}
 }
@@ -100,6 +103,20 @@ func jwksClient() *http.Client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
+
+// certGetter supplies the serving certificate (certReloader.GetCertificate).
+type certGetter func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+
+// newTLSServer returns newHTTPServer's server serving TLS 1.2+ with getCert.
+func newTLSServer(addr string, h http.Handler, getCert certGetter, logger *slog.Logger) *http.Server {
+	s := newHTTPServer(addr, h, logger)
+	s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: getCert}
+	return s
+}
+
+// shutdownTimeout fits a resolve that is still running (20 s, and 5 s for its
+// status write) into the pod's default 30 s grace period.
+const shutdownTimeout = 28 * time.Second
 
 func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	cfg, err := config.Load(cfgPath)
@@ -127,85 +144,127 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("kubernetes config: %w", err)
 	}
-	cs, guardCS, err := newClients(rc)
-	if err != nil {
-		return fmt.Errorf("kubernetes client: %w", err)
-	}
-
-	aud := audit.NewSlogAuditSink(logger)
-	st := store.NewKubernetesSecretStore(cs, cfg.Namespace, time.Now)
-	kek := crypto.NewKubernetesKEK(cs, cfg.Namespace, st, aud)
-	sealer := crypto.NewSealer(kek, rand.Reader)
-	svc := service.NewSecretService(st, sealer, aud, reg, cfg.Limits, time.Now)
-
-	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, jwksClient(), time.Now)
-	verifier := auth.NewSessionVerifier(keys, cfg.Keycloak.Issuers, cfg.Keycloak.ClientID, time.Now)
-	g, guardStarters, err := newGuard(cfg, guardCS, reg, aud)
+	cs, err := newClientsets(rc, cfg.Kubernetes)
 	if err != nil {
 		return err
 	}
-	mgmt := httpapi.NewManagementHandler(verifier, svc, reg, g, logger)
 
+	aud := audit.NewSlogAuditSink(logger)
+	b := newBackends(cs.delivery, cs.management, cfg, reg, aud)
+
+	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, jwksClient(), time.Now)
+	verifier := auth.NewSessionVerifier(keys, cfg.Keycloak.Issuers, cfg.Keycloak.ClientID, time.Now)
+	g, guardStarters, err := newGuard(cfg, cs.guard, reg, aud)
+	if err != nil {
+		return err
+	}
 	certs, err := newCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile, logger)
 	if err != nil {
 		return err
 	}
-	var kekReady atomic.Bool
-	gate := &kekGate{}
+	apis := newAPIServers(verifier, b, reg, g, aud, certs.GetCertificate, logger)
 	onReady := func() {
-		gate.set(mgmt)
-		kekReady.Store(true)
+		apis.open()
 		logger.Info("master key ready")
 	}
 
 	// Health first, so a slow API server during bootstrap still leaves the
 	// pod with /healthz; /readyz stays 503 until the master key is loaded.
-	healthSrv := newHTTPServer(healthAddr, healthHandler(&kekReady))
-	errc := make(chan error, 2)
+	healthSrv := newHTTPServer(healthAddr, healthHandler(&apis.opened), logger)
+	errc := make(chan error, 3)
 	go func() { errc <- healthSrv.ListenAndServe() }()
 	// The guard runs in the background from here on: its informers and probes
 	// never delay the health server or the master-key bootstrap.
 	startGuard(ctx, g, guardStarters, logger)
 
-	if err := loadMasterKey(ctx, kek.Bootstrap, sleepCtx, onReady, logger); err != nil {
+	if err := loadMasterKey(ctx, b.loadKeys, sleepCtx, onReady, logger); err != nil {
 		return err
 	}
 
-	tlsSrv := newHTTPServer(managementAddr, gate)
-	tlsSrv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certs.GetCertificate}
-
-	go func() { errc <- tlsSrv.ListenAndServeTLS("", "") }()
-	logger.Info("serving", "management", managementAddr, "health", healthAddr)
+	managementLn, err := net.Listen("tcp", apis.management.Addr)
+	if err != nil {
+		return err
+	}
+	resolveLn, err := net.Listen("tcp", apis.resolve.Addr)
+	if err != nil {
+		return err
+	}
+	apis.serve(managementLn, resolveLn, errc)
+	logger.Info("serving", "resolve", resolveAddr, "management", managementAddr, "health", healthAddr)
 
 	var serveErr error
 	select {
 	case <-ctx.Done():
 	case serveErr = <-errc:
 	}
-	sc, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	sc, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	for _, s := range []*http.Server{tlsSrv, healthSrv} {
-		_ = s.Shutdown(sc)
-	}
+	shutdownAll(sc, apis.resolve, apis.management, healthSrv)
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return serveErr
 	}
 	return nil
 }
 
-// newClients returns the client for users' requests and one for the guard. Each
-// has its own client-side rate limiter: with a shared one, any signed-in user
-// could keep the guard waiting until delivery stops for everyone.
-func newClients(rc *rest.Config) (requests, guardOnly kubernetes.Interface, err error) {
-	r, err := kubernetes.NewForConfig(rc)
-	if err != nil {
-		return nil, nil, err
+// clientsets are the service's Kubernetes clients, each with its own rate
+// limiter, so that signed-in users filling the management API's cannot delay
+// deliveries, and neither can delay the guard.
+type clientsets struct {
+	delivery   *kubernetes.Clientset // resolve: pod verification, records, master key
+	management *kubernetes.Clientset // the management API: records, master key
+	guard      *kubernetes.Clientset
+}
+
+// newClientsets builds the clients on rc, which it does not modify. In each, one
+// limiter is shared by all API groups: set from k, or client-go's defaults for
+// the guard.
+func newClientsets(rc *rest.Config, k config.Kubernetes) (clientsets, error) {
+	limited := rest.CopyConfig(rc)
+	limited.QPS, limited.Burst = k.QPS, k.Burst
+	var cs clientsets
+	for _, c := range []struct {
+		out  **kubernetes.Clientset
+		rc   *rest.Config
+		name string
+	}{
+		{&cs.delivery, limited, "delivery"}, {&cs.management, limited, "management"}, {&cs.guard, rc, "guard"},
+	} {
+		var err error
+		if *c.out, err = kubernetes.NewForConfig(rest.CopyConfig(c.rc)); err != nil {
+			return clientsets{}, fmt.Errorf("kubernetes %s client: %w", c.name, err)
+		}
 	}
-	g, err := kubernetes.NewForConfig(rc)
-	if err != nil {
-		return nil, nil, err
+	return cs, nil
+}
+
+// backends are what the two APIs work with, each on its own Kubernetes client.
+type backends struct {
+	delivery *service.SecretService
+	pods     *podidentity.PodVerifier
+	manage   *service.SecretService
+	// loadKeys loads the master key into both, creating it on the first start.
+	loadKeys func(context.Context) error
+}
+
+func newBackends(delivery, management kubernetes.Interface, cfg *config.Config, reg *registry.Registry,
+	aud audit.AuditSink) backends {
+	newService := func(c kubernetes.Interface) (*service.SecretService, *crypto.KubernetesKEK) {
+		st := store.NewKubernetesSecretStore(c, cfg.Namespace, time.Now)
+		kek := crypto.NewKubernetesKEK(c, cfg.Namespace, st, aud)
+		return service.NewSecretService(st, crypto.NewSealer(kek, rand.Reader), aud, reg, cfg.Limits, time.Now), kek
 	}
-	return r, g, nil
+	b := backends{pods: podidentity.NewPodVerifier(podidentity.NewKubeTokenReviewer(delivery),
+		podidentity.NewKubePodGetter(delivery), reg)}
+	var kek, manageKEK *crypto.KubernetesKEK
+	b.delivery, kek = newService(delivery)
+	b.manage, manageKEK = newService(management)
+	b.loadKeys = func(ctx context.Context) error {
+		if err := kek.Bootstrap(ctx); err != nil {
+			return err
+		}
+		return manageKEK.Load(ctx)
+	}
+	return b
 }
 
 // starter is a guard dependency that runs until ctx ends (the informers).
@@ -318,8 +377,12 @@ func retryBootstrap(ctx context.Context, boot func(context.Context) error,
 	}
 }
 
-// kekGate answers 503 kek_unavailable until the real handler is set.
-type kekGate struct{ real atomic.Pointer[http.Handler] }
+// kekGate answers 503 kek_unavailable until the real handler is set, and calls
+// refused, if any, for each such answer.
+type kekGate struct {
+	real    atomic.Pointer[http.Handler]
+	refused func(ctx context.Context)
+}
 
 func (g *kekGate) set(h http.Handler) { g.real.Store(&h) }
 
@@ -327,6 +390,9 @@ func (g *kekGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h := g.real.Load(); h != nil {
 		(*h).ServeHTTP(w, r)
 		return
+	}
+	if g.refused != nil {
+		g.refused(r.Context())
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

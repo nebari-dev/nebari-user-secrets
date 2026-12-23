@@ -53,12 +53,25 @@ type handler struct {
 	apps AppLister
 	g    GuardStatus
 	log  *slog.Logger
+	// One request per user runs at a time, so that a user cannot fill the
+	// memory with copies of their own record. turnWait is how long another waits.
+	turns    *turns
+	turnWait time.Duration
+	pace     *pace
+	refused  *refusals
 }
+
+const (
+	// maxPerUser is how many requests of one user may run or wait.
+	maxPerUser = 16
+	turnWait   = 10 * time.Second
+)
 
 // NewManagementHandler returns the management API. Every route acts only on
 // the principal the token verifies to; cookies are never read.
 func NewManagementHandler(v Verifier, s Secrets, apps AppLister, g GuardStatus, log *slog.Logger) http.Handler {
-	h := &handler{v: v, s: s, apps: apps, g: g, log: log}
+	h := &handler{v: v, s: s, apps: apps, g: g, log: log, turns: newTurns(), turnWait: turnWait,
+		pace: newPace(), refused: &refusals{now: time.Now}}
 	mux := http.NewServeMux()
 	route := func(pattern, name string, fn func(http.ResponseWriter, *http.Request, model.Principal)) {
 		mux.Handle(pattern, h.instrument(pattern, name, h.authenticated(fn)))
@@ -93,6 +106,7 @@ type statusRecorder struct {
 	status int
 	wrote  bool
 	code   string // error code of the response, if any
+	paced  bool   // the caller's own pace bounds the request lines
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
@@ -101,19 +115,27 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer (Flush).
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *statusRecorder) Write(b []byte) (int, error) {
 	r.wrote = true
 	return r.ResponseWriter.Write(b)
 }
 
+func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.Handler {
+	return instrument(h.log, h.refused, "httpapi.management.", pattern, name, next)
+}
+
 // instrument starts the span and writes one log line per request: method,
 // route pattern, status and duration, never the token, body or value.
-func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.Handler {
+func instrument(log *slog.Logger, refused *refusals, spanPrefix, pattern, name string, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		ctx, span := otel.Tracer("nebari-user-secrets").Start(r.Context(), "httpapi.management."+name)
+		method := knownMethod(r.Method)
+		ctx, span := otel.Tracer("nebari-user-secrets").Start(r.Context(), spanPrefix+name)
 		defer span.End()
-		span.SetAttributes(attribute.String("http.route", pattern), attribute.String("http.method", r.Method))
+		span.SetAttributes(attribute.String("http.route", pattern), attribute.String("http.method", method))
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		func() {
 			defer func() {
@@ -123,8 +145,8 @@ func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.H
 					}
 					// The panic value may hold a secret: log only its type.
 					span.RecordError(errors.New("handler panic"))
-					h.log.LogAttrs(ctx, slog.LevelError, "panic",
-						slog.String("method", r.Method),
+					log.LogAttrs(ctx, slog.LevelError, "panic",
+						slog.String("method", method),
 						slog.String("route", pattern),
 						slog.String("panic_type", fmt.Sprintf("%T", p)),
 					)
@@ -137,7 +159,7 @@ func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.H
 		}()
 		span.SetAttributes(attribute.Int("http.status_code", rec.status))
 		attrs := []slog.Attr{
-			slog.String("method", r.Method),
+			slog.String("method", method),
 			slog.String("route", pattern),
 			slog.Int("status", rec.status),
 			slog.Duration("duration", time.Since(start)),
@@ -145,8 +167,28 @@ func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.H
 		if rec.code != "" {
 			attrs = append(attrs, slog.String("code", rec.code))
 		}
-		h.log.LogAttrs(ctx, slog.LevelInfo, "request", attrs...)
+		if refused != nil && !rec.paced {
+			dropped, ok := refused.allow()
+			if !ok {
+				return
+			}
+			if dropped > 0 {
+				attrs = append(attrs, slog.Int("dropped_before", dropped))
+			}
+		}
+		log.LogAttrs(ctx, slog.LevelInfo, "request", attrs...)
 	})
+}
+
+// knownMethod is m, or "other" if it is not a standard method: a client may send
+// anything of any length.
+func knownMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return m
+	}
+	return "other"
 }
 
 // bearer extracts the token from "Bearer <token>": scheme matched without
@@ -170,6 +212,18 @@ func (h *handler) authenticated(fn func(http.ResponseWriter, *http.Request, mode
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "invalid_token")
 			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), h.turnWait)
+		defer cancel()
+		done := h.turns.take(ctx, p.Sub, maxPerUser)
+		if done == nil {
+			writeError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		defer done()
+		h.pace.wait(p.Sub)
+		if rec, ok := w.(*statusRecorder); ok {
+			rec.paced = true
 		}
 		fn(w, r, p)
 	}
