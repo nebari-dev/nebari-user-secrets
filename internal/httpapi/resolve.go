@@ -99,13 +99,17 @@ const resolveTimeout = 20 * time.Second
 // resolve answers in the order fixed by the contract: guard, token, guard again
 // with the pod's age, then the owner's record. The first guard check only saves
 // work. The second decides: the policies may stop being enforced, and the pod's
-// annotations be forged, while the pod is looked up. Every denial emits one resolve_denied line.
+// annotations be forged, while the pod is looked up. Every denial emits one
+// resolve_denied line.
 // Delivery status is recorded only when the guard allowed the call, the pod
 // passed verification (or was verified but is not registered), and the pod
 // passed the pod age check, so a pod whose annotations cannot be trusted never
 // writes into a user's status.
 func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	// Not cancelled when the client goes away: a call cancelled while it waits for
+	// the Kubernetes client's rate limit does not give its turn back, so a pod that
+	// keeps connecting and hanging up would use up every other pod's.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), h.timeout)
 	defer cancel()
 	if _, ok := h.g.Allows(); !ok {
 		h.denyGuard(w, r, model.PodIdentity{})

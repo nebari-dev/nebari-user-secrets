@@ -1,0 +1,78 @@
+package main
+
+import (
+	"net"
+	"sync"
+)
+
+// maxResolveConnsPerSource caps the connections one source address, normally one
+// pod, may hold on the resolve port. HTTP/1.1 serves one request at a time per
+// connection, so it also caps that pod's calls waiting for the Kubernetes client's
+// rate limit, which every pod shares. A pod needs one connection.
+const maxResolveConnsPerSource = 8
+
+// perSourceListener closes a new connection at once when its source address
+// already holds limit of them.
+type perSourceListener struct {
+	net.Listener
+	limit int
+
+	mu   sync.Mutex
+	open map[string]int
+}
+
+func newPerSourceListener(ln net.Listener, limit int) *perSourceListener {
+	return &perSourceListener{Listener: ln, limit: limit, open: map[string]int{}}
+}
+
+// Accept implements net.Listener.
+func (l *perSourceListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		src := sourceOf(c.RemoteAddr())
+		if l.take(src) {
+			return &countedConn{Conn: c, release: sync.OnceFunc(func() { l.give(src) })}, nil
+		}
+		_ = c.Close()
+	}
+}
+
+func (l *perSourceListener) take(src string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open[src] >= l.limit {
+		return false
+	}
+	l.open[src]++
+	return true
+}
+
+func (l *perSourceListener) give(src string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open[src]--; l.open[src] == 0 {
+		delete(l.open, src)
+	}
+}
+
+// sourceOf is the address without its port.
+func sourceOf(a net.Addr) string {
+	host, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return a.String()
+	}
+	return host
+}
+
+type countedConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *countedConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}

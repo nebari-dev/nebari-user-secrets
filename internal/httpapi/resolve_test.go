@@ -628,3 +628,31 @@ type panicResolver struct{ fakeResolver }
 func (panicResolver) Resolve(context.Context, model.PodClaim, model.GuardMode) ([]model.ResolvedSecret, error) {
 	panic("panic-value")
 }
+
+// hangUpVerifier is a client going away while its token is checked.
+type hangUpVerifier struct {
+	hangUp context.CancelFunc
+	err    error
+}
+
+func (v *hangUpVerifier) Verify(ctx context.Context, _ string) (model.PodClaim, error) {
+	v.hangUp()
+	v.err = ctx.Err()
+	return goodClm, nil
+}
+
+// A cancelled wait for the Kubernetes client's rate limit does not give its turn
+// back, so hanging up must not cancel one.
+func TestHangingUpDoesNotCancelKubernetesCalls(t *testing.T) {
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	v := &hangUpVerifier{hangUp: hangUp}
+	h := NewResolveHandler(v, &fakeResolver{}, resolveGuard{mode: guard.ModeEnforced, allowed: true, since: vsTime},
+		&recAudit{}, slog.New(slog.DiscardHandler))
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/resolve", nil)
+	r.Header.Set("Authorization", "Bearer "+podToken)
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	if ctx.Err() == nil || v.err != nil {
+		t.Fatalf("client context %v, Kubernetes call context %v; want only the first cancelled", ctx.Err(), v.err)
+	}
+}

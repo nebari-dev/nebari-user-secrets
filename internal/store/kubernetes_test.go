@@ -485,3 +485,21 @@ func TestListingNeverMissesRecords(t *testing.T) {
 		})
 	}
 }
+
+// A pod that got its secrets on a retry must not look failed.
+func TestRecordDeliverySuccessRightAfterFailure(t *testing.T) {
+	ctx := context.Background()
+	s, _, clk := newStore(t)
+	failed := model.DeliveryStatus{App: "jupyter", LastFailure: clk.now(), LastReason: "kek_unavailable"}
+	if err := s.RecordDelivery(ctx, "alice", failed); err != nil {
+		t.Fatal(err)
+	}
+	clk.t = clk.t.Add(2 * time.Second)
+	if err := s.RecordDelivery(ctx, "alice", model.DeliveryStatus{App: "jupyter", LastOK: clk.now(), LastCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Deliveries(ctx, "alice")
+	if err != nil || len(got) != 1 || got[0].LastOK.IsZero() || got[0].LastFailure.IsZero() {
+		t.Fatalf("%+v %v, want both outcomes", got, err)
+	}
+}

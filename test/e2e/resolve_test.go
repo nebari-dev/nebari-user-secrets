@@ -623,7 +623,7 @@ func TestResolveGuard(t *testing.T) {
 }
 
 // TestDurabilityThroughResolve (journey 9): after a rolling restart and a
-// helm upgrade of the service, a new consumer pod still resolves the value.
+// helm upgrade that changes the configuration (so it replaces the pods), a new consumer pod still resolves the value.
 func TestDurabilityThroughResolve(t *testing.T) {
 	api := mgmtClient(t)
 	sub := uniqueSub("durable-r")
@@ -633,7 +633,7 @@ func TestDurabilityThroughResolve(t *testing.T) {
 	mustRun(t, time.Minute, "kubectl", "-n", serviceNS, "rollout", "restart", "deployment/"+releaseName)
 	mustRun(t, 5*time.Minute, "kubectl", "-n", serviceNS, "rollout", "status", "deployment/"+releaseName, "--timeout=280s")
 	mustRun(t, 6*time.Minute, "helm", "upgrade", releaseName, chartDir, "--namespace", serviceNS,
-		"--reuse-values", "--wait", "--timeout", "5m")
+		"--reuse-values", "--set", "kubernetes.burst=101", "--wait", "--timeout", "5m")
 
 	readyForPods(t)
 	_, r := resolveOnce(t, creatorKube(t), consumerPod(sub, consumerApp, true, modeOnce))

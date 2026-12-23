@@ -34,9 +34,8 @@ type Config struct {
 	InitImage  string          `json:"initImage"`
 }
 
-// Kubernetes sets the client rate limit for the store, master key and pod
-// verification calls. The policy guard has its own client with client-go's
-// defaults.
+// Kubernetes sets the rate limit of the delivery client and, separately, of the
+// management API's. The policy guard's client has client-go's defaults.
 type Kubernetes struct {
 	QPS   float32 `json:"qps"`
 	Burst int     `json:"burst"`

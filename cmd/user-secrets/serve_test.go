@@ -26,15 +26,18 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/flowcontrol"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/audit"
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
 	"github.com/nebari-dev/nebari-user-secrets/internal/crypto"
 	"github.com/nebari-dev/nebari-user-secrets/internal/guard"
+	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	"github.com/nebari-dev/nebari-user-secrets/internal/registry"
 )
 
@@ -144,6 +147,68 @@ func TestKEKGate(t *testing.T) {
 	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTeapot {
 		t.Fatalf("after ready: %d", rec.Code)
+	}
+}
+
+// A resolve refused while the master key is not loaded is a denial like any other.
+func TestKEKGateReportsRefusals(t *testing.T) {
+	refused := 0
+	g := &kekGate{refused: func(context.Context) { refused++ }}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", nil)
+	g.ServeHTTP(httptest.NewRecorder(), req)
+	g.set(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	g.ServeHTTP(httptest.NewRecorder(), req)
+	if refused != 1 {
+		t.Fatalf("reported %d refusals, want 1", refused)
+	}
+}
+
+// Users' management calls must not use the client deliveries depend on, nor the
+// other way round.
+func TestBackendsUseTheirOwnClient(t *testing.T) {
+	ctx := context.Background()
+	reg, err := registry.Load(strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, management := fake.NewClientset(), fake.NewClientset()
+	// One cluster behind both: the management client finds the key the other made.
+	management.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		obj, err := delivery.Invokes(a, nil)
+		return true, obj, err
+	})
+	b := newBackends(delivery, management, &config.Config{Namespace: "ns"}, reg, audit.NewSlogAuditSink(discard()))
+	if err := b.loadKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(management.Actions()) == 0 {
+		t.Error("the management API's master key was not loaded")
+	}
+	user := model.Principal{Kind: "user", Sub: "alice"}
+	tests := []struct {
+		name string
+		call func()
+		mgmt bool
+	}{
+		{name: "pod verification", call: func() { _, _ = b.pods.Verify(ctx, "token") }},
+		{name: "resolve", call: func() { _, _ = b.delivery.Resolve(ctx, model.PodClaim{Principal: user}, "enforced") }},
+		{name: "delivery status", call: func() {
+			_ = b.delivery.RecordDelivery(ctx, model.PodClaim{Principal: user}, 0, "")
+		}},
+		{name: "management list", call: func() { _, _ = b.manage.ListForOwner(ctx, user) }, mgmt: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			delivery.ClearActions()
+			management.ClearActions()
+			tt.call()
+			if len(delivery.Actions()) == 0 {
+				t.Fatal("no Kubernetes call")
+			}
+			if got := len(management.Actions()) > 0; got != tt.mgmt {
+				t.Fatalf("used the management client: %v, want %v", got, tt.mgmt)
+			}
+		})
 	}
 }
 
@@ -325,8 +390,8 @@ func TestNewHTTPServerBounds(t *testing.T) {
 	}
 }
 
-// TestTLSServerProtocols: a client that tries HTTP/2 gets it from the
-// management server but only HTTP/1.1 from the resolve server.
+// TestTLSServerProtocols: a client that tries HTTP/2 gets HTTP/1.1 from both
+// servers. The per-source connection limit relies on that.
 func TestTLSServerProtocols(t *testing.T) {
 	dir := t.TempDir()
 	certPath, keyPath := writePair(t, dir, "user-secrets", time.Now())
@@ -336,7 +401,7 @@ func TestTLSServerProtocols(t *testing.T) {
 	}
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mgmt := func() *http.Server { return newTLSServer(managementAddr, ok, certs.GetCertificate) }
-	resolve := func() *http.Server { return newResolveServer(resolveAddr, ok, certs.GetCertificate) }
+	resolve := func() *http.Server { return newTLSServer(resolveAddr, ok, certs.GetCertificate) }
 	tests := []struct {
 		name      string
 		build     func() *http.Server

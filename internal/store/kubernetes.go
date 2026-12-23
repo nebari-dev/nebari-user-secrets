@@ -31,7 +31,12 @@ const (
 	listPage = 25
 )
 
-type deliveryKey struct{ sub, app string }
+// deliveryKey includes the outcome, so that a success is stored even right after
+// a failure: a pod that got its secrets on a retry must not look failed.
+type deliveryKey struct {
+	sub, app string
+	ok       bool
+}
 
 // KubernetesSecretStore stores one Secret per owner plus a -status Secret.
 type KubernetesSecretStore struct {
@@ -162,13 +167,12 @@ func (s *KubernetesSecretStore) Delete(ctx context.Context, ownerSub string) err
 	return nil
 }
 
-// allow reports whether a delivery write for (sub, app) may go now, and if so
-// records the attempt. A failed write is not retried within the interval.
-func (s *KubernetesSecretStore) allow(sub, app string) bool {
+// allow reports whether a delivery write for k may go now, and if so records the
+// attempt. A failed write is not retried within the interval.
+func (s *KubernetesSecretStore) allow(k deliveryKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.clock()
-	k := deliveryKey{sub, app}
 	if last, ok := s.lastSent[k]; ok && now.Sub(last) < deliveryInterval {
 		return false
 	}
@@ -177,7 +181,8 @@ func (s *KubernetesSecretStore) allow(sub, app string) bool {
 }
 
 // RecordDelivery stores d in the owner's status Secret. It is rate-limited to
-// once a minute per (owner, app) per store: a call inside the window writes
+// once a minute per (owner, app, success or failure) per store: a call inside
+// the window writes
 // nothing and returns nil. A failed write is not retried within the window and
 // its error is returned for the caller to log; status is advisory and a caller
 // must never fail a resolve on it. A d with a zero LastOK keeps the stored
@@ -185,7 +190,7 @@ func (s *KubernetesSecretStore) allow(sub, app string) bool {
 func (s *KubernetesSecretStore) RecordDelivery(ctx context.Context, ownerSub string, d model.DeliveryStatus) error {
 	ctx, sp := span(ctx, "RecordDelivery")
 	defer sp.End()
-	if !s.allow(ownerSub, string(d.App)) {
+	if !s.allow(deliveryKey{ownerSub, string(d.App), !d.LastOK.IsZero()}) {
 		return nil
 	}
 	if err := s.writeStatus(ctx, ownerSub, d); err != nil {

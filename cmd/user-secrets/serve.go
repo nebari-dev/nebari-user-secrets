@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -113,13 +114,19 @@ func newTLSServer(addr string, h http.Handler, getCert certGetter) *http.Server 
 	return s
 }
 
-// newResolveServer returns the resolve server, which speaks HTTP/1.1 only.
-func newResolveServer(addr string, h http.Handler, getCert certGetter) *http.Server {
-	s := newTLSServer(addr, h, getCert)
-	// No h2: one small request per pod gains nothing from it, and it drops the h2-specific attack surface.
-	s.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){}
-	return s
+// serveResolve serves srv on its address with at most maxResolveConnsPerSource
+// connections per source address.
+func serveResolve(srv *http.Server) error {
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	return srv.ServeTLS(newPerSourceListener(ln, maxResolveConnsPerSource), "", "")
 }
+
+// shutdownTimeout fits a resolve that is still running (20 s, and 5 s for its
+// status write) into the pod's default 30 s grace period.
+const shutdownTimeout = 28 * time.Second
 
 func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	cfg, err := config.Load(cfgPath)
@@ -153,19 +160,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	}
 
 	aud := audit.NewSlogAuditSink(logger)
-	newService := func(c kubernetes.Interface) (*service.SecretService, *crypto.KubernetesKEK) {
-		st := store.NewKubernetesSecretStore(c, cfg.Namespace, time.Now)
-		kek := crypto.NewKubernetesKEK(c, cfg.Namespace, st, aud)
-		return service.NewSecretService(st, crypto.NewSealer(kek, rand.Reader), aud, reg, cfg.Limits, time.Now), kek
-	}
-	delivery, kek := newService(cs.delivery)
-	manage, manageKEK := newService(cs.management)
-	loadKeys := func(ctx context.Context) error {
-		if err := kek.Bootstrap(ctx); err != nil {
-			return err
-		}
-		return manageKEK.Load(ctx)
-	}
+	b := newBackends(cs.delivery, cs.management, cfg, reg, aud)
 
 	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, jwksClient(), time.Now)
 	verifier := auth.NewSessionVerifier(keys, cfg.Keycloak.Issuers, cfg.Keycloak.ClientID, time.Now)
@@ -173,17 +168,18 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	mgmt := httpapi.NewManagementHandler(verifier, manage, reg, g, logger)
-	pods := podidentity.NewPodVerifier(podidentity.NewKubeTokenReviewer(cs.delivery),
-		podidentity.NewKubePodGetter(cs.delivery), reg)
-	resolve := httpapi.NewResolveHandler(pods, delivery, g, aud, logger)
+	mgmt := httpapi.NewManagementHandler(verifier, b.manage, reg, g, logger)
+	resolve := httpapi.NewResolveHandler(b.pods, b.delivery, g, aud, logger)
 
 	certs, err := newCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile, logger)
 	if err != nil {
 		return err
 	}
 	var kekReady atomic.Bool
-	gate, resolveGate := &kekGate{}, &kekGate{}
+	gate := &kekGate{}
+	resolveGate := &kekGate{refused: func(ctx context.Context) {
+		aud.ResolveDenied(ctx, model.PodIdentity{}, "kek_unavailable")
+	}}
 	onReady := func() {
 		gate.set(mgmt)
 		resolveGate.set(resolve)
@@ -200,15 +196,15 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	// never delay the health server or the master-key bootstrap.
 	startGuard(ctx, g, guardStarters, logger)
 
-	if err := loadMasterKey(ctx, loadKeys, sleepCtx, onReady, logger); err != nil {
+	if err := loadMasterKey(ctx, b.loadKeys, sleepCtx, onReady, logger); err != nil {
 		return err
 	}
 
 	tlsSrv := newTLSServer(managementAddr, gate, certs.GetCertificate)
-	resolveSrv := newResolveServer(resolveAddr, resolveGate, certs.GetCertificate)
+	resolveSrv := newTLSServer(resolveAddr, resolveGate, certs.GetCertificate)
 
 	go func() { errc <- tlsSrv.ListenAndServeTLS("", "") }()
-	go func() { errc <- resolveSrv.ListenAndServeTLS("", "") }()
+	go func() { errc <- serveResolve(resolveSrv) }()
 	logger.Info("serving", "resolve", resolveAddr, "management", managementAddr, "health", healthAddr)
 
 	var serveErr error
@@ -216,7 +212,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	case <-ctx.Done():
 	case serveErr = <-errc:
 	}
-	sc, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	sc, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	for _, s := range []*http.Server{resolveSrv, tlsSrv, healthSrv} {
 		_ = s.Shutdown(sc)
@@ -256,6 +252,36 @@ func newClientsets(rc *rest.Config, k config.Kubernetes) (clientsets, error) {
 		}
 	}
 	return cs, nil
+}
+
+// backends are what the two APIs work with, each on its own Kubernetes client.
+type backends struct {
+	delivery *service.SecretService
+	pods     *podidentity.PodVerifier
+	manage   *service.SecretService
+	// loadKeys loads the master key into both, creating it on the first start.
+	loadKeys func(context.Context) error
+}
+
+func newBackends(delivery, management kubernetes.Interface, cfg *config.Config, reg *registry.Registry,
+	aud audit.AuditSink) backends {
+	newService := func(c kubernetes.Interface) (*service.SecretService, *crypto.KubernetesKEK) {
+		st := store.NewKubernetesSecretStore(c, cfg.Namespace, time.Now)
+		kek := crypto.NewKubernetesKEK(c, cfg.Namespace, st, aud)
+		return service.NewSecretService(st, crypto.NewSealer(kek, rand.Reader), aud, reg, cfg.Limits, time.Now), kek
+	}
+	b := backends{pods: podidentity.NewPodVerifier(podidentity.NewKubeTokenReviewer(delivery),
+		podidentity.NewKubePodGetter(delivery), reg)}
+	var kek, manageKEK *crypto.KubernetesKEK
+	b.delivery, kek = newService(delivery)
+	b.manage, manageKEK = newService(management)
+	b.loadKeys = func(ctx context.Context) error {
+		if err := kek.Bootstrap(ctx); err != nil {
+			return err
+		}
+		return manageKEK.Load(ctx)
+	}
+	return b
 }
 
 // starter is a guard dependency that runs until ctx ends (the informers).
@@ -368,8 +394,12 @@ func retryBootstrap(ctx context.Context, boot func(context.Context) error,
 	}
 }
 
-// kekGate answers 503 kek_unavailable until the real handler is set.
-type kekGate struct{ real atomic.Pointer[http.Handler] }
+// kekGate answers 503 kek_unavailable until the real handler is set, and calls
+// refused, if any, for each such answer.
+type kekGate struct {
+	real    atomic.Pointer[http.Handler]
+	refused func(ctx context.Context)
+}
 
 func (g *kekGate) set(h http.Handler) { g.real.Store(&h) }
 
@@ -377,6 +407,9 @@ func (g *kekGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h := g.real.Load(); h != nil {
 		(*h).ServeHTTP(w, r)
 		return
+	}
+	if g.refused != nil {
+		g.refused(r.Context())
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

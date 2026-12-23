@@ -297,7 +297,7 @@ Every scheduler and worker pod resolves at its own start, so workers added hours
 
 - One Kubernetes Secret per owner, in the service's own namespace, named `us-` plus the first 32 hex characters of the SHA-256 of the `sub` (written `us-<sub>` elsewhere in this document). The `sub` cannot be used directly: Keycloak gives users federated without import an id like `f:<component>:<username>`, which is not a valid Secret name. The record's `ownerSub` is checked on every read. Only the service's ServiceAccount can read Secrets in that namespace.
 - Each Secret holds one JSON document (`record.json`) with the owner's secrets and enablements (see Data models). Values are stored encrypted (below), as base64-encoded bytes, so any byte sequence round-trips. Writes use `resourceVersion` optimistic concurrency.
-- A second per-owner Secret `us-<sub>-status` holds delivery status per app (last success time and count, last failure time and reason), written at most once a minute per app per replica, so resolve traffic never contends with management writes. Writes are best-effort: a failed write is logged and never fails the resolve. Status is recorded only for a pod that passed verification (UID matched, annotations read from the API server) while the guard is verified or overridden, so an untrusted annotation can never write into another user's status. Earlier failures appear only in the pod's `.status` and in `resolve_denied` audit lines.
+- A second per-owner Secret `us-<sub>-status` holds delivery status per app (last success time and count, last failure time and reason), written at most once a minute per app and outcome per replica, so resolve traffic never contends with management writes. Writes are best-effort: a failed write is logged and never fails the resolve. Status is recorded only for a pod that passed verification (UID matched, annotations read from the API server) while the guard is verified or overridden, so an untrusted annotation can never write into another user's status. Earlier failures appear only in the pod's `.status` and in `resolve_denied` audit lines.
 - `record.json` carries `schemaVersion`.
 - Limits enforced on write: at most 50 secrets per user, each value at most 32 KiB before encryption, and the whole encoded `record.json` at most 512 KiB, which keeps it under the 1 MiB Secret limit with margin (encryption adds 28 bytes per value). Names match `^[A-Za-z_][A-Za-z0-9_]{0,63}$`. The management API reports usage against these limits.
 
@@ -345,7 +345,7 @@ Enforcement: the service validates the suffix and applies the prefix at write an
 ## Audit
 
 - `secret_read`, one line per secret returned: `{"event":"secret_read","owner_sub":..,"reader_sub":..,"secret":<name>,"app":..,"pod":"<ns>/<name>","pod_uid":..,"sa":..,"guard":"enforced"|"overridden","ts":..}`.
-- `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`).
+- `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`, `pod_missing`, `kubernetes_unavailable`, `kek_unavailable`, `decrypt_failed`).
 - `secret_write` for management API writes, with owner, actor, secret and action (`create`, `update`, `rotate` or `delete`; with `_unconfirmed` appended when the Kubernetes API did not say whether the write was stored).
 - `guard_state` on every state change (`verified`, `confirmed_bad` with reason, `unknown`, `overridden`).
 - `key_event` for master-key and data-key operations: `kek_created`, `kek_rotated` (new id, records rewrapped), `kek_retired`, `dek_rotated` (owner), `kek_unavailable`, and `decrypt_failed` (owner, secret, no detail that could help an attacker), with the actor for admin commands.
@@ -618,6 +618,7 @@ type StateStore interface { // the user-secrets-guard-state ConfigMap
 func NewGuard(w AdmissionWatcher, p Prober, expected Expectation, wantCreators map[string]string, store StateStore, aud audit.AuditSink, configuredMode model.GuardMode, grace time.Duration, now func() time.Time) *Guard
 func (g *Guard) Evaluate(ctx context.Context) GuardState // on watch events (after a 2 s settle), on a 2-30 s backoff while not verified, and every 5 minutes
 func (g *Guard) Allows() (model.GuardMode, bool)
+func (g *Guard) Trusts(created time.Time) (mode model.GuardMode, allowed, after bool) // the state and the pod's age in one check, for resolve
 func (g *Guard) State() GuardState // for GET /api/v1/status
 func (g *Guard) VerifiedSince() time.Time // monotonic; persisted in the user-secrets-guard-state ConfigMap
 
