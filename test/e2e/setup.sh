@@ -11,8 +11,8 @@ set -euo pipefail
 CLUSTER=us-e2e
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Versions (KIND_NODE_IMAGE, CALICO_VERSION, GATEWAY_API_VERSION,
-# CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE) and
-# manifest checksums (CALICO_SHA256, GATEWAY_API_SHA256) come from ci/pins.env.
+# CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE,
+# SOCAT_IMAGE) and # manifest checksums (CALICO_SHA256, GATEWAY_API_SHA256) come from ci/pins.env.
 source "$ROOT/ci/load-pins.sh"
 NODE_IMAGE=$KIND_NODE_IMAGE
 # Calico manifest from the release tag:
@@ -196,7 +196,7 @@ apply_bundle() {
 
 install_clients() {
   log "starting the landing proxy and the workload client"
-  kubectl apply -f "$FIXTURES/clients.yaml"
+  sed "s|\${SOCAT_IMAGE}|$SOCAT_IMAGE|g" "$FIXTURES/clients.yaml" | kubectl apply -f -
   kubectl -n "$LANDING_NS" wait --for=condition=Ready pod/landing-proxy --timeout=180s
   kubectl -n e2e-workload wait --for=condition=Ready pod/workload-client --timeout=180s
 }

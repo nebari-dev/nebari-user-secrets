@@ -52,6 +52,11 @@ func TestLoadPins(t *testing.T) {
 		{name: "command substitution", in: "A=1\nB=$(id)\n", wantErr: "line 2"},
 		{name: "backtick", in: "A=`id`\n", wantErr: "line 1"},
 		{name: "parameter expansion", in: "A=1\n\nB=${HOME}\n", wantErr: "line 3"},
+		{name: "bare variable, which make expands", in: "A=a$HOMEb\n", wantErr: "line 1"},
+		{name: "hash, where make ends the value", in: "A=x#y\n", wantErr: "line 1"},
+		{name: "quote", in: "A=\"x\"\n", wantErr: "line 1"},
+		{name: "backslash", in: "A=x\\\nB=1\n", wantErr: "line 1"},
+		{name: "trailing space", in: "A=x \n", wantErr: "line 1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -117,6 +122,7 @@ var pinKeys = []string{
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
 	"PAUSE_IMAGE", "SANDBOX_ACTION_REF", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
+	"SOCAT_IMAGE",
 }
 
 // copyCheckedKeys are the pins whose values the "no other copy" scan looks
@@ -132,7 +138,7 @@ var copyCheckedKeys = []string{
 	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
-	"PAUSE_IMAGE", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
+	"PAUSE_IMAGE", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE", "SOCAT_IMAGE",
 }
 
 // crossChecked are the sources that cannot read ci/pins.env and so hold their
@@ -145,6 +151,8 @@ var crossChecked = map[string][]string{
 var (
 	dockerfileArg = regexp.MustCompile(`(?m)^ARG GO_BUILDER_IMAGE=(\S*)\s*$`)
 	dockerfileRun = regexp.MustCompile(`(?m)^FROM (gcr\.io/\S*)\s*$`)
+	toolVersion   = regexp.MustCompile(`(?m)^\s+version:\s*(.*?)\s*$`)
+	pinnedVersion = regexp.MustCompile(`^\$\{\{ env\.[A-Z_]+ \}\}$`)
 	sandboxRef    = regexp.MustCompile(`nebari-dev/action-nebari-sandbox(?:/[^@\s]*)?@([^\s"'#]+)`)
 )
 
@@ -214,6 +222,19 @@ func TestPinsMatchSources(t *testing.T) {
 		})
 	}
 
+	t.Run("workflow tool versions come from the pins", func(t *testing.T) {
+		n := 0
+		for p, b := range workflowFiles(t, root) {
+			for _, m := range toolVersion.FindAllSubmatch(b, -1) {
+				if n++; !pinnedVersion.Match(m[1]) {
+					t.Errorf("%s: version: %s, want ${{ env.<pin> }}", p, m[1])
+				}
+			}
+		}
+		if n == 0 {
+			t.Error("no version: input found in any workflow")
+		}
+	})
 	t.Run("no other copy of a pin value", func(t *testing.T) {
 		for _, c := range pinCopies(t, os.DirFS(root), pins) {
 			t.Errorf("%s holds %s's value %q: read it from ci/pins.env instead", c.where, c.key, c.value)
@@ -236,7 +257,7 @@ func dockerfileMatch(root string, re *regexp.Regexp) ([]string, error) {
 }
 
 func workflowSandboxRefs(root string) ([]string, error) {
-	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))
+	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +390,24 @@ func TestContainsPin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// workflowFiles returns every workflow by its path from the repo root.
+func workflowFiles(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no workflows under .github/workflows (%v)", err)
+	}
+	files := map[string][]byte{}
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[".github/workflows/"+filepath.Base(p)] = b
+	}
+	return files
 }
 
 func repoRoot(t *testing.T) string {

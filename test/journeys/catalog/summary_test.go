@@ -154,6 +154,37 @@ func TestRenderSummaryNotCovered(t *testing.T) {
 	}
 }
 
+func TestUnproven(t *testing.T) {
+	both := catalog.Results{"TestE2E": "pass", "run.sh:policy B": "pass"}
+	tests := []struct {
+		name string
+		in   catalog.SummaryInput
+		want string // in the only error; empty means none
+	}{
+		{name: "passed", in: catalog.SummaryInput{Tier: 2, Results: both}},
+		{name: "failed", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{"TestUnit": "fail"}}, want: "J1.1"},
+		{name: "skipped", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{"TestUnit": "skip"}}, want: "J1.1"},
+		{name: "never ran", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{}}, want: "J1.1"},
+		{name: "a Go job does not answer for the policy section",
+			in: catalog.SummaryInput{Tier: 2, GoTests: true, Results: catalog.Results{"TestE2E": "pass"}}},
+		{name: "a policy job does not answer for the Go test",
+			in: catalog.SummaryInput{Tier: 2, Policy: true, Results: catalog.Results{"run.sh:policy B": "pass"}}},
+		{name: "a policy job whose section never ran",
+			in: catalog.SummaryInput{Tier: 2, Policy: true, Results: catalog.Results{}}, want: "J1.2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := catalog.Unproven(validCatalog(), tt.in)
+			if tt.want == "" && len(errs) == 0 {
+				return
+			}
+			if tt.want == "" || len(errs) != 1 || !strings.Contains(errs[0].Error(), tt.want) {
+				t.Fatalf("Unproven = %v, want one error naming %q", errs, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseTestJSON(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -162,7 +193,7 @@ func TestParseTestJSON(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "pass, fail, skip; subtests and package events ignored",
+			name: "pass, fail, skip; passed and failed subtests and package events ignored",
 			in: `{"Action":"run","Package":"p","Test":"TestA"}
 {"Action":"output","Package":"p","Test":"TestA","Output":"=== RUN TestA\n"}
 {"Action":"pass","Package":"p","Test":"TestA/sub","Elapsed":0}
@@ -175,13 +206,22 @@ func TestParseTestJSON(t *testing.T) {
 			want: catalog.Results{"TestA": "pass", "TestB": "fail", "TestC": "skip"},
 		},
 		{
-			name: "same name in two packages: fail wins over pass, pass over skip",
+			name: "a skipped subtest makes its test a skip",
+			in: `{"Action":"skip","Package":"p","Test":"TestA/sub/deep"}
+{"Action":"pass","Package":"p","Test":"TestA"}
+{"Action":"skip","Package":"p","Test":"TestB/sub"}
+{"Action":"fail","Package":"p","Test":"TestB"}
+`,
+			want: catalog.Results{"TestA": "skip", "TestB": "fail"},
+		},
+		{
+			name: "same name in two packages: fail wins over skip, skip over pass",
 			in: `{"Action":"pass","Package":"p","Test":"TestA"}
 {"Action":"fail","Package":"q","Test":"TestA"}
 {"Action":"skip","Package":"p","Test":"TestB"}
 {"Action":"pass","Package":"q","Test":"TestB"}
 `,
-			want: catalog.Results{"TestA": "fail", "TestB": "pass"},
+			want: catalog.Results{"TestA": "fail", "TestB": "skip"},
 		},
 		{name: "non-JSON lines are skipped", in: "go: downloading x\n{\"Action\":\"pass\",\"Test\":\"TestA\"}\n",
 			want: catalog.Results{"TestA": "pass"}},
@@ -263,8 +303,8 @@ func TestResultsMerge(t *testing.T) {
 			wantAfter: catalog.Results{"A": "fail"}},
 		{name: "fail kept", dst: catalog.Results{"A": "fail"}, src: catalog.Results{"A": "pass"},
 			wantAfter: catalog.Results{"A": "fail"}},
-		{name: "pass over skip", dst: catalog.Results{"A": "skip"}, src: catalog.Results{"A": "pass"},
-			wantAfter: catalog.Results{"A": "pass"}},
+		{name: "skip over pass", dst: catalog.Results{"A": "skip"}, src: catalog.Results{"A": "pass"},
+			wantAfter: catalog.Results{"A": "skip"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

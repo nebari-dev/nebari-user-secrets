@@ -62,7 +62,7 @@ jobs:
       - name: Summary
         if: always()
         run: >-
-          go run ./test/journeys/cmd/summary --tier 1
+          go run ./test/journeys/cmd/summary --tier 1 --require-pass
           --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
           --results unit.json
 
@@ -105,7 +105,7 @@ jobs:
       - name: Summary
         if: always()
         run: >-
-          go run ./test/journeys/cmd/summary --tier 2
+          go run ./test/journeys/cmd/summary --tier 2 --require-pass
           --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
           --results e2e.json,integration.json
 
@@ -142,6 +142,6 @@ jobs:
         env:
           K8S: ${{ matrix.k8s }}
         run: >-
-          go run ./test/journeys/cmd/summary --tier 2
+          go run ./test/journeys/cmd/summary --tier 2 --require-pass
           --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
           --policy-results "test/policy/results/$K8S.txt"

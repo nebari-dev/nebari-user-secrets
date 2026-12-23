@@ -152,6 +152,10 @@ journeys:
         tier: 1
         status: covered
         tests: [TestPodVerifier, TestResolveFiltersByApp, TestResolveHandler, TestVerify, TestRoutes]
+      - id: J8.2
+        tier: 2
+        status: covered
+        tests: [TestManagementRejectsOtherClient, TestResolveFromLabelledPod]
   - id: J9
     feature: F11
     checks:
@@ -309,6 +313,10 @@ journeys:
         until: Slice 10 (injector)
 
 platform_checks:
+  - id: P2.1
+    tier: 2
+    status: covered
+    tests: [TestServiceReadyUnderPolicy, TestServingCertChainsToNICRoot]
   - id: P3.1
     tier: 3
     status: planned

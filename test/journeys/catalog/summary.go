@@ -23,9 +23,9 @@ const (
 )
 
 // rank orders outcomes when one name reports more than once (the same test
-// name in two packages, or a repeated policy section): fail wins over pass,
-// pass over skip.
-var rank = map[string]int{ResultSkip: 1, ResultPass: 2, ResultFail: 3}
+// name in two packages, or a repeated policy section): the worst wins, so a
+// skip is never hidden by a pass.
+var rank = map[string]int{ResultPass: 1, ResultSkip: 2, ResultFail: 3}
 
 // Merge adds src to r; for a name in both, the worse outcome is kept.
 func (r Results) Merge(src Results) {
@@ -47,8 +47,9 @@ type testEvent struct {
 }
 
 // ParseTestJSON reads go test -json output and returns the outcome of every
-// top-level test; subtests and package-level events are ignored. Lines that
-// are not JSON objects (for example go: downloading ...) are skipped.
+// top-level test. A skipped subtest makes its test a skip, which go test itself
+// reports as a pass; other subtest and package-level events are ignored. Lines
+// that are not JSON objects (for example go: downloading ...) are skipped.
 func ParseTestJSON(r io.Reader) (Results, error) {
 	res := Results{}
 	sc := bufio.NewScanner(r)
@@ -62,12 +63,13 @@ func ParseTestJSON(r io.Reader) (Results, error) {
 		if err := json.Unmarshal(line, &ev); err != nil {
 			return nil, fmt.Errorf("go test -json line %d: %w", n, err)
 		}
-		if ev.Test == "" || strings.Contains(ev.Test, "/") {
+		name, _, sub := strings.Cut(ev.Test, "/")
+		if name == "" || sub && ev.Action != ResultSkip {
 			continue
 		}
 		switch ev.Action {
 		case ResultPass, ResultFail, ResultSkip:
-			res.add(ev.Test, ev.Action)
+			res.add(name, ev.Action)
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -119,8 +121,49 @@ type SummaryInput struct {
 	Tier                         int
 	Commit, QueueHead, QueueBase string
 	Results                      Results
-	NIC                          *NICInfo
-	Timing, Resources, Note      string
+	// GoTests and Policy say which kinds of tests this job ran. The checks'
+	// other tests belong to another job and are left out. Neither set means both.
+	GoTests, Policy         bool
+	NIC                     *NICInfo
+	Timing, Resources, Note string
+}
+
+// inScope returns the tests of names that this job ran.
+func (in SummaryInput) inScope(names []string) []string {
+	if in.GoTests == in.Policy {
+		return names
+	}
+	var out []string
+	for _, n := range names {
+		if strings.HasPrefix(n, PolicyPrefix) == in.Policy {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// Unproven returns an error for every covered check of the tier with a test in
+// scope that did not pass: one that failed, was skipped or never ran.
+func Unproven(c *Catalog, in SummaryInput) []error {
+	var errs []error
+	for _, ch := range c.checks() {
+		if ch.Tier != in.Tier || ch.Status != StatusCovered {
+			continue
+		}
+		if result, list := checkResult(in.inScope(ch.Tests), in.Results); result != ResultPass {
+			errs = append(errs, fmt.Errorf("check %s is marked covered but its result is %q: %s", ch.ID, result, list))
+		}
+	}
+	return errs
+}
+
+// checks returns the journeys' checks and then the platform checks.
+func (c *Catalog) checks() []Check {
+	var all []Check
+	for _, j := range c.Journeys {
+		all = append(all, j.Checks...)
+	}
+	return append(all, c.PlatformChecks...)
 }
 
 // RenderSummary writes a job summary in Markdown: the note, the commit (and
@@ -168,16 +211,15 @@ func RenderSummary(c *Catalog, pins Pins, in SummaryInput, w io.Writer) error {
 		}
 		result, list := "-", tests(ch.Tests)
 		if ch.Status == StatusCovered {
-			result, list = checkResult(ch.Tests, in.Results)
+			names := in.inScope(ch.Tests)
+			if len(names) == 0 {
+				return // another job of this tier reports it
+			}
+			result, list = checkResult(names, in.Results)
 		}
 		p("| %s | %s | %s | %s | %s | %s |\n", cell(ch.ID), cell(ch.Status), result, list, cell(ch.Reason), cell(ch.Until))
 	}
-	for _, j := range c.Journeys {
-		for _, ch := range j.Checks {
-			row(ch)
-		}
-	}
-	for _, ch := range c.PlatformChecks {
+	for _, ch := range c.checks() {
 		row(ch)
 	}
 

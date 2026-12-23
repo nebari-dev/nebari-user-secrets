@@ -10,6 +10,8 @@ Per-user secrets for Nebari workloads: users store API keys once, tied to their 
 - `docs/design/user-secrets-spec.md`: the detailed spec (types, method signatures, program layout, call stacks, test seams, Journeys that define done). The `### Program layout` section is the source of truth for where code goes.
 - `docs/architecture/contracts.md` and `docs/architecture/patterns.md`: the contracts and patterns the code follows.
 - `cluster/`: the two ValidatingAdmissionPolicies, their bindings, a kustomization, and `REVIEW.md` for cluster-scoped review.
+- `ci/pins.env`: every external version CI uses, written only there.
+- `test/journeys/catalog.yaml`: which test covers which user journey. A covered check must pass in CI: a skipped or missing test fails the job. After editing it run `make coverage-doc`.
 - `test/policy/`: the admission test matrix and transcripts for Kubernetes 1.30, 1.32 and 1.34.
 
 ## Contracts

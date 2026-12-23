@@ -93,6 +93,7 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J7.2 | F4 | Admission policy matrix, one case per rule, per Kubernetes version | 2 (policy matrix) | covered |
 | J7.3 | F4 | dask-gateway-pack's DaskCluster policy | - | not-covered: lives in dask-gateway-pack |
 | J8.1 | F4 | Wrong app, wrong SA, user tokens at resolve, wrong client at management | 1 | covered |
+| J8.2 | F4 | Wrong client at management and delivery to a labelled pod, on kind | 2 | covered |
 | J9.1 | F11 | Restart and `helm upgrade` keep secrets; a replica answers throughout | 2 | covered |
 | J10.1 | F1 | Rotate reaches pods started afterwards; delete removes it | 3 (test-consumer pod) | planned: Slice 9 (init container) |
 | J11.1 | F7 | Audit sink and handler: `secret_read` fields, one `resolve_denied` per denial reason, no value or token substrings | 1 | covered |

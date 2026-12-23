@@ -477,23 +477,7 @@ func TestRepoCatalog(t *testing.T) {
 		t.Errorf("catalog: %v", e)
 	}
 
-	workflows, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(workflows) == 0 {
-		t.Fatal("no .github/workflows/*.yml found")
-	}
-	files := map[string][]byte{}
-	for _, p := range workflows {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rel, _ := filepath.Rel(root, p)
-		files[filepath.ToSlash(rel)] = b
-	}
-	for _, e := range catalog.ScanWorkflowSecrets(files) {
+	for _, e := range catalog.ScanWorkflowSecrets(workflowFiles(t, root)) {
 		t.Errorf("workflow: %v", e)
 	}
 

@@ -2,7 +2,7 @@
 
 <!-- Generated from test/journeys/catalog.yaml by `make coverage-doc`. Do not edit by hand. -->
 
-Journey checks covered in CI: 18 of 37. `planned` and `not-covered` checks count as not covered. Tier 1 runs unit and chart tests, Tier 2 the kind suite (build tags `e2e` and `integration`) and the policy matrix (`run.sh:<section>`), Tier 3 real Nebari (build tag `journeys`). Platform checks are not journeys and are listed apart.
+Journey checks covered in CI: 19 of 38. `planned` and `not-covered` checks count as not covered. Tier 1 runs unit and chart tests, Tier 2 the kind suite (build tags `e2e` and `integration`) and the policy matrix (`run.sh:<section>`), Tier 3 real Nebari (build tag `journeys`). Platform checks are not journeys and are listed apart.
 
 ## Features
 
@@ -37,6 +37,7 @@ Journey checks covered in CI: 18 of 37. `planned` and `not-covered` checks count
 | J7.2 | F4 | 2 | covered | `run.sh:policy B: creator allowlist`, `run.sh:policy A: shape and immutability`, `run.sh:pods/binding`, `run.sh:token minting`, `run.sh:kubelet-minted projected token (pod must start)`, `run.sh:service account: dry-run only, and the probe`, `run.sh:label changes through subresources` | - | - |
 | J7.3 | F4 | - | not-covered | - | The DaskCluster admission policy lives in dask-gateway-pack and is tested there | never in this repo |
 | J8.1 | F4 | 1 | covered | `TestPodVerifier`, `TestResolveFiltersByApp`, `TestResolveHandler`, `TestVerify`, `TestRoutes` | - | - |
+| J8.2 | F4 | 2 | covered | `TestManagementRejectsOtherClient`, `TestResolveFromLabelledPod` | - | - |
 | J9.1 | F11 | 2 | covered | `TestDurabilityAcrossRestart`, `TestDurabilityThroughResolve` | - | - |
 | J10.1 | F1 | 3 | planned | - | Needs the init container to deliver into a test-consumer pod | Slice 9 (init container) |
 | J11.1 | F7 | 1 | covered | `TestAuditLines`, `TestAuditNeverLogsSecrets`, `TestResolveHandler` | - | - |
@@ -67,4 +68,5 @@ Journey checks covered in CI: 18 of 37. `planned` and `not-covered` checks count
 
 | Check | Tier | Status | Tests | Reason | Until |
 |---|---|---|---|---|---|
+| P2.1 | 2 | covered | `TestServiceReadyUnderPolicy`, `TestServingCertChainsToNICRoot` | - | - |
 | P3.1 | 3 | planned | `TestChartConvergesOnNebari` | Platform check (features F4, F11), not a journey; Tier 3 on a real Nebari arrives with the Tier 3 workflow | Slice 8 |
