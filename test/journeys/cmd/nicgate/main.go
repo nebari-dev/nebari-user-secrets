@@ -1,7 +1,7 @@
-// Command nicgate decides whether Tier 3 blocks merges: it blocks only once
-// the latest NIC release contains NIC_REQUIRED_COMMIT (the commit that added
-// the cluster CA). It writes blocking, nic-tag and nic-commit to
-// $GITHUB_OUTPUT (stdout when unset) and exits 1 when it cannot decide.
+// Command nicgate finds the NIC release Tier 3 installs, the latest one, and
+// writes nic-tag and nic-commit to $GITHUB_OUTPUT (stdout when unset). It exits
+// 1 when it cannot tell, or when that release lacks NIC_REQUIRED_COMMIT (the
+// commit that added the cluster CA).
 package main
 
 import (
@@ -19,7 +19,7 @@ const (
 	baseURL = "https://api.github.com"
 	repo    = "nebari-dev/nebari-infrastructure-core"
 	// About two minutes of retries (5+10+15+20+25 s of backoff): a gate
-	// failure fails tier3 in every mode, so ride out short API outages.
+	// failure fails tier3, so ride out short API outages.
 	attempts = 6
 	backoff  = 5 * time.Second
 )
@@ -38,12 +38,12 @@ func run(ctx context.Context, stdout io.Writer) error {
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	api := gate.NewGitHubAPI(client, baseURL, repo, os.Getenv("GITHUB_TOKEN"))
-	d, err := gate.Decide(ctx, api, required, attempts, backoff)
+	r, err := gate.Latest(ctx, api, required, attempts, backoff)
 	if err != nil {
 		return err
 	}
 
-	text, err := d.GitHubOutput()
+	text, err := r.GitHubOutput()
 	if err != nil {
 		return err
 	}

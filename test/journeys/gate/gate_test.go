@@ -36,27 +36,26 @@ func (f *fakeAPI) Contains(context.Context, string, string) (bool, error) {
 	return f.contains, nil
 }
 
-func TestDecide(t *testing.T) {
-	open := gate.Decision{Tag: "v1.2.3", Commit: "abc"}
-	blocking := gate.Decision{Tag: "v1.2.3", Commit: "abc", Blocking: true}
+func TestLatest(t *testing.T) {
+	release := gate.Release{Tag: "v1.2.3", Commit: "abc"}
 	tests := []struct {
 		name     string
 		api      *fakeAPI
 		attempts int
-		want     gate.Decision
-		wantErr  bool
+		want     gate.Release
+		wantErr  string
 		wantCall int // LatestRelease calls
 	}{
-		{"required commit not in release (behind)", &fakeAPI{contains: false}, 3, open, false, 1},
-		{"release contains it (ahead or identical)", &fakeAPI{contains: true}, 3, blocking, false, 1},
-		{"two transient errors then success", &fakeAPI{failures: 2, contains: true}, 3, blocking, false, 3},
-		{"three errors give an error", &fakeAPI{failures: 3, contains: true}, 3, gate.Decision{}, true, 3},
+		{"required commit not in release (behind)", &fakeAPI{contains: false}, 3, gate.Release{}, "does not contain", 1},
+		{"release contains it (ahead or identical)", &fakeAPI{contains: true}, 3, release, "", 1},
+		{"two transient errors then success", &fakeAPI{failures: 2, contains: true}, 3, release, "", 3},
+		{"three errors give an error", &fakeAPI{failures: 3, contains: true}, 3, gate.Release{}, "transient", 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := gate.Decide(context.Background(), tt.api, "req", tt.attempts, time.Microsecond)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			got, err := gate.Latest(context.Background(), tt.api, "req", tt.attempts, time.Microsecond)
+			if (err != nil) != (tt.wantErr != "") || err != nil && !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tt.wantErr)
 			}
 			if got != tt.want {
 				t.Errorf("got %+v, want %+v", got, tt.want)
@@ -72,26 +71,26 @@ func TestGitHubOutput(t *testing.T) {
 	const sha = "dfae9f2ea2e89d0ccab464f7e7d5285e6defec59"
 	tests := []struct {
 		name    string
-		d       gate.Decision
+		r       gate.Release
 		want    string
 		wantErr bool
 	}{
-		{"valid tag and sha", gate.Decision{Tag: "v0.18.0", Commit: sha},
-			"blocking=false\nnic-tag=v0.18.0\nnic-commit=" + sha + "\n", false},
-		{"blocking", gate.Decision{Tag: "rel/1.2_rc-1", Commit: sha, Blocking: true},
-			"blocking=true\nnic-tag=rel/1.2_rc-1\nnic-commit=" + sha + "\n", false},
-		{"tag with newline", gate.Decision{Tag: "v1\nblocking=true", Commit: sha}, "", true},
-		{"tag with carriage return", gate.Decision{Tag: "v1\rblocking=true", Commit: sha}, "", true},
-		{"tag with space", gate.Decision{Tag: "v1 x", Commit: sha}, "", true},
-		{"empty tag", gate.Decision{Commit: sha}, "", true},
-		{"sha too short", gate.Decision{Tag: "v1", Commit: sha[:39]}, "", true},
-		{"sha uppercase", gate.Decision{Tag: "v1", Commit: strings.ToUpper(sha)}, "", true},
-		{"sha not hex", gate.Decision{Tag: "v1", Commit: strings.Repeat("g", 40)}, "", true},
-		{"sha with newline", gate.Decision{Tag: "v1", Commit: sha[:39] + "\n"}, "", true},
+		{"valid tag and sha", gate.Release{Tag: "v0.18.0", Commit: sha},
+			"nic-tag=v0.18.0\nnic-commit=" + sha + "\n", false},
+		{"other tag characters", gate.Release{Tag: "rel/1.2_rc-1", Commit: sha},
+			"nic-tag=rel/1.2_rc-1\nnic-commit=" + sha + "\n", false},
+		{"tag with newline", gate.Release{Tag: "v1\nnic-commit=x", Commit: sha}, "", true},
+		{"tag with carriage return", gate.Release{Tag: "v1\rnic-commit=x", Commit: sha}, "", true},
+		{"tag with space", gate.Release{Tag: "v1 x", Commit: sha}, "", true},
+		{"empty tag", gate.Release{Commit: sha}, "", true},
+		{"sha too short", gate.Release{Tag: "v1", Commit: sha[:39]}, "", true},
+		{"sha uppercase", gate.Release{Tag: "v1", Commit: strings.ToUpper(sha)}, "", true},
+		{"sha not hex", gate.Release{Tag: "v1", Commit: strings.Repeat("g", 40)}, "", true},
+		{"sha with newline", gate.Release{Tag: "v1", Commit: sha[:39] + "\n"}, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.d.GitHubOutput()
+			got, err := tt.r.GitHubOutput()
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -102,10 +101,10 @@ func TestGitHubOutput(t *testing.T) {
 	}
 }
 
-func TestDecideStopsOnCancel(t *testing.T) {
+func TestLatestStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := gate.Decide(ctx, &fakeAPI{failures: 5}, "req", 3, time.Hour)
+	_, err := gate.Latest(ctx, &fakeAPI{failures: 5}, "req", 3, time.Hour)
 	if err == nil {
 		t.Fatal("want error on cancelled context")
 	}

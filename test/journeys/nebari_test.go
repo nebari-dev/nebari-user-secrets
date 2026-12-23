@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -170,7 +169,7 @@ type putBody struct {
 // with a token from Keycloak's password grant for the chart's client, stores
 // vendor_key bound to an app and lists it with its binding, through a pod in
 // the landing namespace that carries the landing frontend's labels. Neither
-// response contains the value.
+// response contains the value, plain or in base64.
 func TestManagementOnNebari(t *testing.T) {
 	issuer := mustEnv(t, "KEYCLOAK_ISSUER")
 	domain := mustEnv(t, "NEBARI_DOMAIN")
@@ -183,8 +182,8 @@ func TestManagementOnNebari(t *testing.T) {
 		t.Fatalf("token iss/azp/sub = %q/%q/%q, want %q/%q/non-empty", c.Iss, c.Azp, c.Sub, issuer, clientID)
 	}
 
-	// Start from an empty record, as a new user would, also on a rerun
-	// against a kept cluster.
+	// Start from an empty record, as a new user would, also when the test is
+	// repeated with the same user.
 	secrets := kube(t).CoreV1().Secrets(serviceNS)
 	for _, name := range []string{model.SecretName(c.Sub), model.StatusSecretName(c.Sub)} {
 		err := secrets.Delete(context.Background(), name, metav1.DeleteOptions{})
@@ -203,7 +202,7 @@ func TestManagementOnNebari(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("PUT status = %d, want 201; body %s", status, body)
 	}
-	if strings.Contains(string(body), value) {
+	if leaks(body, value) {
 		t.Fatal("PUT response contains the value")
 	}
 
@@ -211,7 +210,7 @@ func TestManagementOnNebari(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET status = %d, want 200; body %s", status, body)
 	}
-	if strings.Contains(string(body), value) {
+	if leaks(body, value) {
 		t.Fatal("GET response contains the value")
 	}
 	var view model.OwnerView
@@ -226,4 +225,10 @@ func TestManagementOnNebari(t *testing.T) {
 		len(view.Secrets[0].Bindings) != 1 || view.Secrets[0].Bindings[0] != want {
 		t.Fatalf("secrets = %+v, want vendor_key bound as %+v", view.Secrets, want)
 	}
+}
+
+// leaks reports whether body holds value as it is or as the API carries it.
+func leaks(body []byte, value string) bool {
+	return bytes.Contains(body, []byte(value)) ||
+		bytes.Contains(body, []byte(base64.StdEncoding.EncodeToString([]byte(value))))
 }

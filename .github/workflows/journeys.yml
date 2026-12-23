@@ -7,10 +7,9 @@ name: Journeys
 # required check name in the main ruleset (docs/architecture/contracts.md,
 # "Required check names"): renaming it is a contract change.
 #
-# Blocking is decided per run by cmd/nicgate: only once the latest NIC release
-# contains NIC_REQUIRED_COMMIT (nebari-infrastructure-core#787) does a failure
-# fail the job. Until then a merge_group run skips everything after the gate,
-# and tag and dispatch runs report failures as warnings and exit 0.
+# It installs the latest NIC release. cmd/nicgate fails the job if that release
+# lacks NIC_REQUIRED_COMMIT (nebari-infrastructure-core#787, in every release
+# since v0.19.0), because the chart cannot install without it.
 on:
   pull_request:
   merge_group:
@@ -34,7 +33,8 @@ env:
 
 jobs:
   tier3:
-    # Reports as skipped on pull requests (fork PRs get no token to deploy with).
+    # Reports as skipped on pull requests: a run takes about 10 minutes, and the
+    # merge queue runs it before a merge.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -57,23 +57,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: go run ./test/journeys/cmd/nicgate
-      - name: Decide whether to run
-        # Everything after the gate runs unless this is a merge queue run
-        # against a NIC release without #787.
-        id: run
-        env:
-          BLOCKING: ${{ steps.gate.outputs.blocking }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          if [[ "$BLOCKING" == true || "$EVENT" != merge_group ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Read the NIC project
         id: project
-        if: steps.run.outputs.run == 'true'
         # NIC names the kind cluster after project_name and keeps the local
         # GitOps repository at ~/.nic/gitops/<project_name>.
         run: |
@@ -86,20 +72,17 @@ jobs:
           echo "deploy $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
       - name: Deploy Nebari
         id: deploy
-        if: steps.run.outputs.run == 'true'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
-        uses: nebari-dev/deploy-nebari-action@13484a5f9f42f8378b88d4426d3b0244522e347d # v0.3.0
+        uses: nebari-dev/deploy-nebari-action@0156325a933300fe42afd63371b30a28ff6678cd # v0.4.0
         with:
           config: test/journeys/nic-config.yaml
           # Always the gate's release tag; the action downloads that release.
           nic-version: ${{ steps.gate.outputs.nic-tag }}
           wait: true
-          destroy: true
+          # The runner is thrown away, and a failed destroy would fail a good run.
+          destroy: false
           token: ${{ github.token }}
       - name: Build the image and load it into the cluster
         id: image
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         run: |
           echo "image $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
           img="ghcr.io/nebari-dev/nebari-user-secrets:ci-${GITHUB_SHA}"
@@ -114,8 +97,6 @@ jobs:
           echo "USER_SECRETS_IMAGE=$img" >> "$GITHUB_ENV"
       - name: Seed Keycloak
         id: seed
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         env:
           KEYCLOAK_ADMIN_PASSWORD: ${{ steps.deploy.outputs.keycloak-admin-password }}
         run: |
@@ -123,8 +104,6 @@ jobs:
           bash test/journeys/seed-keycloak.sh
       - name: Prepare the install
         id: prepare
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         env:
           ISSUER_BASE: ${{ steps.deploy.outputs.keycloak-issuer-url }}
           DOMAIN: ${{ steps.deploy.outputs.domain }}
@@ -148,22 +127,16 @@ jobs:
           echo "CHART_DIR=$dir" >> "$GITHUB_ENV"
       - name: Register the chart
         id: register-chart
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         run: |
           echo "register-chart $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
           bash test/journeys/register-app.sh user-secrets "$CHART_DIR" test/journeys/gitops/user-secrets.yaml
       - name: Register the cluster bundle
         id: register-cluster
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         run: |
           echo "register-cluster $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
           bash test/journeys/register-app.sh user-secrets-cluster cluster test/journeys/gitops/user-secrets-cluster.yaml
       - name: Platform convergence
         id: converge
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         # Within 10 minutes: every Argo CD Application Healthy, and ours
         # (user-secrets, user-secrets-cluster) also Synced. NIC's own
         # Applications may stay OutOfSync while Healthy (gateway-config,
@@ -179,7 +152,7 @@ jobs:
                 (.items[]
                   | select(.status.health.status != "Healthy"
                       or ((.metadata.name | IN($ours[])) and .status.sync.status != "Synced"))
-                  | "\(.metadata.name) \(.status.sync.status)/\(.status.health.status)")')
+                  | "\(.metadata.name) \(.status.sync.status)/\(.status.health.status)")') || pending="cannot list Applications"
             if [[ -z "$pending" ]]; then
               kubectl -n argocd get applications
               break
@@ -194,8 +167,6 @@ jobs:
           done
       - name: Journeys
         id: journeys
-        if: steps.run.outputs.run == 'true' && steps.deploy.outcome == 'success'
-        continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
         # KUBECONFIG (from the deploy action), KEYCLOAK_ISSUER, NEBARI_DOMAIN
         # and JOURNEY_USER/JOURNEY_PASSWORD come from $GITHUB_ENV.
         run: |
@@ -207,7 +178,7 @@ jobs:
         # The deploy action reports neither, so Tier 3 measures its own:
         # wall time between the steps' start marks, the runner's memory and
         # disk, and the pods' requests against each node's allocatable.
-        if: always() && steps.run.outputs.run == 'true'
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
         run: |
           echo "end $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
           {
@@ -237,17 +208,9 @@ jobs:
         env:
           NIC_TAG: ${{ steps.gate.outputs.nic-tag }}
           NIC_COMMIT: ${{ steps.gate.outputs.nic-commit }}
-          BLOCKING: ${{ steps.gate.outputs.blocking }}
-          RUN: ${{ steps.run.outputs.run }}
         run: |
-          args=(--tier 3 --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
+          args=(--tier 3 --require-pass --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
             --results journeys.json --nic-tag "$NIC_TAG" --nic-commit "$NIC_COMMIT")
-          if [[ "$BLOCKING" == true ]]; then
-            args+=(--blocking --require-pass)
-          fi
-          if [[ "$RUN" == false ]]; then
-            args+=(--note "Tier 3 skipped in the merge queue: NIC $NIC_TAG does not contain #787 (non-blocking)")
-          fi
           if [[ -f "$RUNNER_TEMP/tier3-timing.md" ]]; then
             args+=(--timing "$(cat "$RUNNER_TEMP/tier3-timing.md")")
           fi
@@ -255,29 +218,3 @@ jobs:
             args+=(--resources "$(cat "$RUNNER_TEMP/tier3-resources.md")")
           fi
           go run ./test/journeys/cmd/summary "${args[@]}"
-      - name: Fail when blocking
-        if: always()
-        env:
-          BLOCKING: ${{ steps.gate.outputs.blocking }}
-          OUTCOMES: >-
-            deploy=${{ steps.deploy.outcome }}
-            image=${{ steps.image.outcome }}
-            seed=${{ steps.seed.outcome }}
-            prepare=${{ steps.prepare.outcome }}
-            register-chart=${{ steps.register-chart.outcome }}
-            register-cluster=${{ steps.register-cluster.outcome }}
-            converge=${{ steps.converge.outcome }}
-            journeys=${{ steps.journeys.outcome }}
-        run: |
-          failed=()
-          for o in $OUTCOMES; do
-            [[ "${o#*=}" == failure ]] && failed+=("${o%%=*}")
-          done
-          if ((${#failed[@]} == 0)); then
-            exit 0
-          fi
-          if [[ "$BLOCKING" == true ]]; then
-            echo "::error::Tier 3 failed (BLOCKING): ${failed[*]}"
-            exit 1
-          fi
-          echo "::warning::Tier 3 failed (NON-BLOCKING until a NIC release contains #787): ${failed[*]}"

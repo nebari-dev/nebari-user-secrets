@@ -108,11 +108,9 @@ func ParsePolicyTranscript(r io.Reader) (Results, error) {
 	return res, nil
 }
 
-// NICInfo is the NIC release a Tier 3 run installed, and whether it contains
-// NIC_REQUIRED_COMMIT (so whether the run blocks).
+// NICInfo is the NIC release a Tier 3 run installed.
 type NICInfo struct {
 	Tag, Commit string
-	Blocking    bool
 }
 
 // SummaryInput is everything a job summary shows besides the catalog and
@@ -186,11 +184,7 @@ func RenderSummary(c *Catalog, pins Pins, in SummaryInput, w io.Writer) error {
 		p("**Merge queue:** head %s, base %s\n\n", code(in.QueueHead), code(in.QueueBase))
 	}
 	if in.NIC != nil {
-		gate := "NON-BLOCKING"
-		if in.NIC.Blocking {
-			gate = "BLOCKING"
-		}
-		p("**NIC release:** %s at %s: **%s**\n\n", code(in.NIC.Tag), code(in.NIC.Commit), gate)
+		p("**NIC release:** %s at %s\n\n", code(in.NIC.Tag), code(in.NIC.Commit))
 	}
 
 	p("### Pins (ci/pins.env)\n\n| Pin | Value |\n|---|---|\n")

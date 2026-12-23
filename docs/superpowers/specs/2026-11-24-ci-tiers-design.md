@@ -52,6 +52,8 @@ The user picked approach 1.
 
 **Changed 2026-11-25 (user decision):** Tier 3 moved to `deploy-nebari-action` v0.3.0. The first proof runs showed `action-nebari-sandbox` v3.0.0 cannot deploy NIC v0.15.0 or later: its `wait-platform.sh` requires namespace `metallb-system`, which NIC removed in nebari-infrastructure-core#640 (first in v0.15.0), and its `scripts/install-nic.sh:189` `git clone --branch=<ref>` cannot fetch a commit sha, which the proof run needs. The sandbox is deprecated in favour of `deploy-nebari-action` (sandbox issue #102), whose own CI deploys NIC v0.18.0 on kind. Its `add-software-pack` equivalent is still an open PR, so Tier 3 has its own `register-app.sh`; the convergence wait is the action's own `wait`, plus Tier 3's check after registering.
 
+**Changed 2026-12-23: Tier 3 always blocks.** NIC v0.19.0 (2026-11-30) was the first release with #787, so the non-blocking mode described next has served its purpose and is removed. Kept, it would have skipped Tier 3 and still passed if an older release were ever marked latest. The gate step now fails the job in that case. Tier 3 also moved to `deploy-nebari-action` v0.4.0 (dependency updates only) and no longer runs `nic destroy` on a runner that is thrown away.
+
 **Keeping Tier 3 non-blocking until NIC ships #787, mechanism (b) (my call, from my recommendation; the user picked approach 1 without choosing a or b):** Tier 3 is a required check from the day the ruleset requires anything. A gate step resolves the latest NIC release and asks GitHub whether that tag contains `de81b11`. While it does not, a `merge_group` run skips everything after the gate and passes with a summary line saying why (user decision: the queue should not pay the bring-up time for a failure we already expect); a tag or `workflow_dispatch` run runs in full, records every failure as a warning under a `NON-BLOCKING` heading, and exits 0. Once a release contains #787, the same job fails on any journey failure with nobody editing anything. The alternative (a), `continue-on-error` flipped by hand later, was rejected because nobody would remember to flip it.
 
 ## Features
@@ -161,7 +163,7 @@ One file, `ci/pins.env`, `KEY=value` lines with a comment per pin giving its sou
 | `GO_BUILDER_IMAGE` | golang:1.26.12@sha256:<digest> (Task 28's carry-forward lands here) |
 | `PAUSE_IMAGE` | registry.k8s.io/pause:3.10@sha256:ee6521f2... |
 | `CURL_IMAGE` | curl image by digest, for in-cluster HTTP from `setup.sh` and the e2e helpers (added in Task 24) |
-| `DEPLOY_ACTION_REF` | the commit of nebari-dev/deploy-nebari-action v0.3.0 (documentation only, see below) |
+| `DEPLOY_ACTION_REF` | the commit of nebari-dev/deploy-nebari-action v0.4.0 (documentation only, see below) |
 
 Every image, archive and manifest above also has its digest or checksum in the file, so an upstream that moves a tag cannot change what CI runs. The policy matrix takes its node images from `POLICY_NODE_IMAGES`.
 
@@ -175,7 +177,7 @@ Every tier's last step (`if: always()`) writes to `$GITHUB_STEP_SUMMARY`:
 2. every pin from `ci/pins.env`, as a table;
 3. the tier's check results from the catalog: covered checks run in this tier with pass or fail, and the not-covered and planned checks with their reasons.
 
-Tier 3 adds the resolved NIC release tag and its commit, whether it contains `NIC_REQUIRED_COMMIT` (and so whether this run is `BLOCKING` or `NON-BLOCKING`), and Tier 3's own timing (wall time per step) and resource figures (runner memory and disk, pod requests against node allocatable), since the deploy action reports none.
+Tier 3 adds the resolved NIC release tag and its commit, and Tier 3's own timing (wall time per step) and resource figures (runner memory and disk, pod requests against node allocatable), since the deploy action reports none.
 
 The user's request ended mid-sentence at "Write the resolved NIC version, the commit under test, and every"; this design reads it as "every pinned dependency version".
 
@@ -192,13 +194,13 @@ The user's request ended mid-sentence at "Write the resolved NIC version, the co
 
 Tier 3 steps:
 
-1. Load pins; resolve the latest NIC release (`gh api repos/nebari-dev/nebari-infrastructure-core/releases/latest`) and whether it contains `NIC_REQUIRED_COMMIT` (`compare/<commit>...<tag>`, status `ahead` or `identical`); set `BLOCKING`.
-2. `deploy-nebari-action` with `config: test/journeys/nic-config.yaml` (the action's default local kind config with a fixed `project_name`), `nic-version: <resolved tag>`, `wait: true` (Argo CD convergence) and `destroy: true`.
+1. Load pins; resolve the latest NIC release (`gh api repos/nebari-dev/nebari-infrastructure-core/releases/latest`) and whether it contains `NIC_REQUIRED_COMMIT` (`compare/<commit>...<tag>`, status `ahead` or `identical`); fail if it does not.
+2. `deploy-nebari-action` with `config: test/journeys/nic-config.yaml` (the action's default local kind config with a fixed `project_name`), `nic-version: <resolved tag>`, `wait: true` (Argo CD convergence) and `destroy: false`.
 3. Build the image from the checkout and `kind load` it into `kind-<cluster-name>`.
 4. `test/journeys/register-app.sh` for `user-secrets` (the chart plus `values-nebari.yaml`) and `user-secrets-cluster` (`cluster/`): copies each into NIC's local GitOps repository (`~/.nic/gitops/<project_name>`), writes its Application manifest from `test/journeys/gitops/` into `apps/` (the image tag of the build and the chart values a Nebari install would set), commits, refreshes `nebari-root` and waits for the Application to exist.
 5. Platform convergence check: every Argo CD Application `Synced` and `Healthy`, bounded wait.
 6. `go test -tags journeys ./test/journeys` against the deployed cluster's kubeconfig, with outputs passed as env.
-7. Summary. If `BLOCKING` is false: in `merge_group`, steps 2-6 are skipped and the job passes; on tag and dispatch, failures from steps 2-6 are summary warnings and the job exits 0. If true, they fail the job.
+7. Summary. A failed step, or a covered check that did not pass, fails the job.
 
 **One-off proof run (user decision).** Before the CI slice's checkpoint, Tier 3 is run once by hand with the deploy action's `nic-version` set to `de81b1131fbe26fca289f841347d84af727f692f` (the #787 merge), on a scratch branch whose workflow is edited for that run only and never merged. Its passing output is the evidence that `P3.1` and `J1.3` are `covered`. No trigger in the merged workflows can select a NIC commit; they only resolve the latest release.
 
@@ -361,7 +363,7 @@ Production (Tier 2):
 
 Production (Tier 3, merge_group / tag / dispatch):
   journeys.yml tier3
-    → resolve latest NIC release; compare with NIC_REQUIRED_COMMIT → BLOCKING
+    → resolve latest NIC release; fail unless it contains NIC_REQUIRED_COMMIT
     → deploy-nebari-action (kind, NIC local provider, test/journeys/nic-config.yaml; waits for Argo CD)
     → docker build; kind load into cluster <project_name>
     → register-app.sh (chart from checkout → ~/.nic/gitops/<project_name> → root App-of-Apps → Argo CD)
@@ -369,7 +371,7 @@ Production (Tier 3, merge_group / tag / dispatch):
     → go test -tags journeys ./test/journeys -json
       → Keycloak admin API (master admin password output) creates the test client and user
       → management API via port-forward; resolve from test pods
-    → summary --tier 3 (NIC tag, BLOCKING, Tier 3's timing and resource figures)
+    → summary --tier 3 (NIC tag, Tier 3's timing and resource figures)
 ```
 
 ### Component trees and DI
@@ -393,12 +395,12 @@ The definition of done for the CI work itself (IDs C1...C8, separate from the se
 | # | Item | Proof | Check method | Evidence |
 |---|------|-------|--------------|----------|
 | C1 | A PR from a fork gets every required check to a result without any repo secret | A fork PR shows `tier1`, `tier2-e2e` and the three `tier2-policy` checks passing and `tier3` skipped; the catalog test fails on a workflow that reads `secrets.` other than `GITHUB_TOKEN` | automated: catalog test table case; narrated: checks list of a real fork PR | |
-| C2 | A reviewer can tell from any job summary what was tested against what | Each tier's summary shows the commit SHA, every pin from `ci/pins.env`, and per check pass/fail or its not-covered reason; Tier 3 adds the NIC tag, `BLOCKING`/`NON-BLOCKING`, timing and resource reports | automated: `RenderSummary` table test; narrated: screenshots of real summaries from all three tiers | |
+| C2 | A reviewer can tell from any job summary what was tested against what | Each tier's summary shows the commit SHA, every pin from `ci/pins.env`, and per check pass/fail or its not-covered reason; Tier 3 adds the NIC tag, timing and resource reports | automated: `RenderSummary` table test; narrated: screenshots of real summaries from all three tiers | |
 | C3 | A gap cannot pass as covered | Tier 1 fails on each of: a `covered` check naming a missing test, a journey removed from the catalog, a missing reason, a stale `docs/ci/coverage.md`, a pin out of sync with the Go constant, the Dockerfile or the deploy action ref | automated: catalog table tests, one case per failure | |
 | C4 | Changing a pin changes it everywhere | Editing `CALICO_VERSION` in `ci/pins.env` alone changes what `make e2e-up` installs; no pinned version string appears outside `ci/pins.env` except the three cross-checked ones | automated: catalog test grep; narrated: `setup.sh` log line after the edit | |
 | C5 | Tier 2 runs the commit's own image against real Keycloak and the policy matrix | `tier2-e2e` obtains tokens from Keycloak (no JWKS stand-in left in `test/e2e`); the three `tier2-policy` jobs each report their Kubernetes version | narrated: CI run links and log excerpts | |
-| C6 | Tier 3 installs our chart through Argo CD on NIC and runs journeys | The one-off run on `de81b11` passes `P3.1` and `J1.3` with the Application `Synced`/`Healthy` and the certificate issued by `nebari-ca-issuer`; a dispatch run on the latest release reports `NON-BLOCKING` and exits 0 | narrated: both run links and summaries | |
-| C7 | Tier 3 starts blocking by itself once NIC ships #787 | The gate says non-blocking for v0.18.0 and blocking for a tag containing `de81b11`; in `merge_group` while non-blocking, `tier3` passes with the skip line. The `merge_group` half is verified after the user turns the queue on | automated: gate table test with a fake compare API; narrated: a `merge_group` run after turn-on | |
+| C6 | Tier 3 installs our chart through Argo CD on NIC and runs journeys | The one-off run on `de81b11` passes `P3.1` and `J1.3` with the Application `Synced`/`Healthy` and the certificate issued by `nebari-ca-issuer`, and so does a run on the latest release | narrated: both run links and summaries | |
+| C7 | Tier 3 never passes on a NIC release without #787 | The gate fails for a release that lacks `de81b11` and names the release for one that contains it | automated: gate table test with a fake compare API | |
 | C8 | The user has the turn-on report before anything is turned on | Report covers merge queue and proposed ruleset, stacking behaviour, measured Tier 3 time and size, queue throughput and batch size, runner fit; the `main` ruleset is unchanged | narrated: report in the PR; `gh api repos/nebari-dev/nebari-user-secrets/rulesets` output before and after | |
 
 ## Calls made after the builder check
@@ -407,7 +409,7 @@ These are my calls, not the user's; each is open to correction at review.
 
 - **Which PRs the new checks guard.** The CI slice sits after Slice 6, so PRs #1 to #7 carry the old `ci.yml` (jobs `ci` and `e2e`) and never report `tier1` and the rest. The ruleset requiring the new names is therefore turned on only after the CI slice has merged to `main`; the report says so. Until then the old jobs keep running on the earlier PRs. No backport into earlier branches.
 - **Lint.** The lint fix lands on the Slice 6 branch: `ci.yml` keeps golangci-lint v2.4.0 but sets `install-mode: goinstall`, so the action builds it with go.mod's Go 1.26 instead of downloading the Go 1.25 binary that refuses this module. No linter version change, so no new findings; PRs #2 to #6 stay red until their slices merge in order.
-- **What non-blocking covers.** While the latest NIC release lacks #787, every step after the gate (platform bring-up, image build and load, install, convergence, journey tests) reports failures as warnings and the job exits 0. The gate step itself retries its two GitHub API calls three times and fails the job if it still cannot decide, because guessing either way is wrong: guessing blocking stalls the queue, guessing non-blocking hides real failures once #787 ships.
+- **The gate never guesses.** It retries its two GitHub API calls for about two minutes and fails the job if it still cannot tell which release is latest or whether it contains #787.
 - **Slice numbering.** The CI work is two slices, because one PR would be well over the plan's 400-line guideline: Slice 7 (Tiers 1 and 2, pins, catalog, Keycloak) and Slice 8 (Tier 3, gate, proof run, turn-on report). Later slices renumber: init container 9, injector 10, release 11. The catalog's `until:` values and the table above use these numbers. The `GO_BUILDER_IMAGE` pin takes over Task 28's builder pin.
 - **Runner does not fit.** No switch is built now. If the report shows Tier 3 does not fit a standard runner, the user edits `journeys.yml` to drop `merge_group` and removes `tier3` from the ruleset.
 

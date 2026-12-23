@@ -1,5 +1,5 @@
-// Package gate decides whether Tier 3 blocks merges: it blocks only once the
-// latest NIC release contains the commit that added the cluster CA.
+// Package gate finds the NIC release Tier 3 installs: the latest one, which
+// must contain the commit that added the cluster CA.
 package gate
 
 import (
@@ -22,11 +22,9 @@ type ReleaseAPI interface {
 	Contains(ctx context.Context, tag, commit string) (bool, error)
 }
 
-// Decision is the gate's verdict.
-type Decision struct {
+// Release is the NIC release to install.
+type Release struct {
 	Tag, Commit string
-	// Blocking is true when the latest release contains the required commit.
-	Blocking bool
 }
 
 var (
@@ -34,43 +32,46 @@ var (
 	tagRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
 )
 
-// GitHubOutput renders d as $GITHUB_OUTPUT lines. It rejects a tag or commit
+// GitHubOutput renders r as $GITHUB_OUTPUT lines. It rejects a tag or commit
 // that is not a plain tag name or 40 lowercase hex digits, so an API value
 // cannot add or override output lines.
-func (d Decision) GitHubOutput() (string, error) {
-	if !tagRE.MatchString(d.Tag) {
-		return "", fmt.Errorf("release tag %q is not a plain tag name", d.Tag)
+func (r Release) GitHubOutput() (string, error) {
+	if !tagRE.MatchString(r.Tag) {
+		return "", fmt.Errorf("release tag %q is not a plain tag name", r.Tag)
 	}
-	if !commitRE.MatchString(d.Commit) {
-		return "", fmt.Errorf("release commit %q is not 40 lowercase hex digits", d.Commit)
+	if !commitRE.MatchString(r.Commit) {
+		return "", fmt.Errorf("release commit %q is not 40 lowercase hex digits", r.Commit)
 	}
-	return fmt.Sprintf("blocking=%t\nnic-tag=%s\nnic-commit=%s\n", d.Blocking, d.Tag, d.Commit), nil
+	return fmt.Sprintf("nic-tag=%s\nnic-commit=%s\n", r.Tag, r.Commit), nil
 }
 
-// Decide asks api for the latest release and whether it contains required,
-// retrying a failing call up to attempts times, sleeping backoff times the
-// attempt number between tries. It never guesses: persistent errors are
-// returned.
-func Decide(ctx context.Context, api ReleaseAPI, required string, attempts int,
-	backoff time.Duration) (Decision, error) {
-	var d Decision
+// Latest returns the latest release, or an error if it does not contain
+// required: Tier 3 never passes by skipping. A failing call is retried up to
+// attempts times, sleeping backoff times the attempt number between tries.
+func Latest(ctx context.Context, api ReleaseAPI, required string, attempts int,
+	backoff time.Duration) (Release, error) {
+	var r Release
 	err := retry(ctx, attempts, backoff, func() error {
 		var err error
-		d.Tag, d.Commit, err = api.LatestRelease(ctx)
+		r.Tag, r.Commit, err = api.LatestRelease(ctx)
 		return err
 	})
 	if err != nil {
-		return Decision{}, fmt.Errorf("latest release: %w", err)
+		return Release{}, fmt.Errorf("latest release: %w", err)
 	}
+	var contains bool
 	err = retry(ctx, attempts, backoff, func() error {
 		var err error
-		d.Blocking, err = api.Contains(ctx, d.Tag, required)
+		contains, err = api.Contains(ctx, r.Tag, required)
 		return err
 	})
 	if err != nil {
-		return Decision{}, fmt.Errorf("compare %s...%s: %w", required, d.Tag, err)
+		return Release{}, fmt.Errorf("compare %s...%s: %w", required, r.Tag, err)
 	}
-	return d, nil
+	if !contains {
+		return Release{}, fmt.Errorf("latest release %s does not contain the required commit %s", r.Tag, required)
+	}
+	return r, nil
 }
 
 func retry(ctx context.Context, attempts int, backoff time.Duration, f func() error) error {

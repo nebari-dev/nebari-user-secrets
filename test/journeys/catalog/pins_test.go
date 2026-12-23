@@ -432,10 +432,13 @@ func repoPins(t *testing.T, root string) catalog.Pins {
 func TestWorkflowsArePinned(t *testing.T) {
 	root := repoRoot(t)
 	pins := repoPins(t, root)
-	t.Run("a blocking tier 3 requires its checks to pass", func(t *testing.T) {
+	t.Run("tier 3 requires its checks to pass", func(t *testing.T) {
 		b := workflowFiles(t, root)[".github/workflows/journeys.yml"]
-		if n := bytes.Count(b, []byte("args+=(--blocking --require-pass)")); n != 1 {
-			t.Errorf("journeys.yml passes --require-pass with --blocking %d times, want 1", n)
+		if n := bytes.Count(b, []byte("args=(--tier 3 --require-pass ")); n != 1 {
+			t.Errorf("journeys.yml requires tier 3's checks to pass %d times, want 1", n)
+		}
+		if bytes.Contains(b, []byte("continue-on-error")) {
+			t.Error("journeys.yml ignores a failed step")
 		}
 	})
 	t.Run("a node image for every policy version", func(t *testing.T) {
