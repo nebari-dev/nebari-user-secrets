@@ -28,6 +28,12 @@ const (
 	// and gated by policiesDirty at :241 and :267; the same 1 s, hard-coded, at
 	// v0.30.0 :181). A probe sent sooner can meet the previous enforcement.
 	SettleDelay = 2 * time.Second
+	// SettleMax is the longest a stream of watch events, each restarting the
+	// settle delay, can put off an evaluation: a stored fault must be refreshed
+	// within FaultTTL. An evaluation this starts may meet the previous
+	// enforcement; the one after the settle delay still follows, and
+	// VerifiedSinceMargin covers the pods admitted in between.
+	SettleMax = 10 * time.Second
 	// RetryInitial and RetryMax bound the backoff on which Run re-evaluates
 	// while the state is confirmed_bad or unknown: RetryInitial, doubling, at
 	// most RetryMax, reset once the state is verified and on every watch
@@ -50,8 +56,8 @@ const (
 	flushTimeout    = 10 * time.Second
 	// FaultTTL is how long another replica's fault counts after its value was
 	// last seen to change. A replica that still sees the fault refreshes it at
-	// least every RetryMax plus one evaluation (TestRunTimingInvariants); one
-	// that does not is gone.
+	// least every RetryMax plus SettleMax plus one evaluation
+	// (TestRunTimingInvariants); one that does not is gone.
 	FaultTTL = 3 * time.Minute
 	// syncPollInterval is how often Run checks, until both caches have synced,
 	// whether they have, so the first full evaluation does not wait for the
@@ -76,6 +82,12 @@ const (
 // reacts to their events when the AdmissionWatcher and StateStore provide it.
 type changeNotifier interface {
 	Changed() <-chan struct{}
+}
+
+// failureNotifier is implemented by ConfigMapStateStore. Its cache does not
+// change when its watch breaks, so Run asks for an evaluation, which reads live.
+type failureNotifier interface {
+	WatchFailed() <-chan struct{}
 }
 
 // Guard combines the watched objects, the probes and the shared guard state
@@ -240,13 +252,13 @@ func (g *Guard) recheck(o outcome) outcome {
 	}
 	s := g.snapshot()
 	if ok, reason := g.expected.Compare(s.p, s.b, s.cm, g.wantCM); !ok {
-		return outcome{state: StateConfirmedBad, reason: reason, fault: o.fault}
+		return outcome{state: StateConfirmedBad, reason: reason, fault: o.fault, probesPassed: o.probesPassed}
 	}
 	if st, _ := g.store.Stored(); o.state == StateVerified && g.activeFault(st) {
 		return outcome{state: StateUnknown, reason: reasonOtherReplica, movePending: true, probesPassed: true}
 	}
 	if o.state == StateVerified && fingerprint(s.p, s.b, s.cm) != o.fp {
-		return outcome{state: StateUnknown, reason: reasonObjectsMoved, movePending: true}
+		return outcome{state: StateUnknown, reason: reasonObjectsMoved, movePending: true, probesPassed: true}
 	}
 	return o
 }
@@ -328,24 +340,36 @@ func (g *Guard) check(ctx context.Context, sawBad bool) outcome {
 	move := sawBad || !has || stored.BadMarker != "" || len(stored.Faults) > 0 || stored.Fingerprint != fp || stored.VerifiedSince.IsZero()
 
 	res, err := g.p.Probe(ctx)
+	o, ok := judge(res)
+	o.movePending, o.err = move, err
+	if o.state == StateConfirmedBad {
+		return o // concluded, even if a later probe ran out of time
+	}
 	if err != nil {
 		return outcome{state: StateUnknown, reason: "probe did not complete", movePending: move, err: err}
 	}
-	if o, ok := judge(res); !ok {
-		o.movePending = move
+	if !ok {
 		return o
 	}
+	o = g.conclude(ctx, fp, sawBad, move)
+	o.probesPassed = true
+	return o
+}
 
+// conclude computes the verdict once every probe had the right outcome, and
+// moves verifiedSince if needed. move is whether the state read before the
+// probes asked for it.
+func (g *Guard) conclude(ctx context.Context, fp string, sawBad, move bool) outcome {
 	// Re-read the stored state now that the probes passed: the marker observed
 	// here, before the server time is read, is the only one this move may
-	// clear.
-	stored, has, err = g.store.Load(ctx)
+	// clear. Live, because the cache may not show another replica's fault.
+	stored, has, err := g.store.Load(ctx)
 	if err != nil {
-		return outcome{state: StateUnknown, reason: "guard state unreadable", movePending: move, probesPassed: true, err: err}
+		return outcome{state: StateUnknown, reason: "guard state unreadable", movePending: move, err: err}
 	}
 	expired, active := g.observeFaults(stored)
 	if active {
-		return outcome{state: StateUnknown, reason: reasonOtherReplica, movePending: true, probesPassed: true}
+		return outcome{state: StateUnknown, reason: reasonOtherReplica, movePending: true}
 	}
 	move = sawBad || !has || stored.BadMarker != "" || len(expired) > 0 || stored.Fingerprint != fp || stored.VerifiedSince.IsZero()
 	if !move {
@@ -458,7 +482,7 @@ func (g *Guard) applyLocked(ctx context.Context, o outcome) GuardState {
 		}
 	case StateConfirmedBad:
 		g.sawBad = true
-		g.faulty = g.faulty || o.fault
+		g.faulty = o.fault || g.faulty && !o.probesPassed
 		g.markPending = true // written by Evaluate's flushMark, outside mu
 	case StateVerified:
 		g.verifiedFP = o.fp
@@ -525,6 +549,7 @@ const (
 	timerSettle timerKind = iota
 	timerRetry
 	timerTick
+	timerSettleMax
 )
 
 // timer is the part of time.Timer Run uses.
@@ -542,7 +567,8 @@ func newRealTimer(_ timerKind, d time.Duration) timer { return realTimer{time.Ne
 
 // Run evaluates once, then as soon as the watcher and the guard-state store
 // have synced, SettleDelay after the latest watch event (when the watcher
-// provides Changed), on a backoff while the state is confirmed_bad or unknown
+// provides Changed) and at most SettleMax after the first, when the store's
+// watch fails, on a backoff while the state is confirmed_bad or unknown
 // (RetryInitial doubling to RetryMax, reset on verified and on a watch event), and every
 // EvaluateInterval, until ctx ends. It returns nil then.
 //
@@ -591,6 +617,10 @@ func (g *Guard) Run(ctx context.Context) error {
 	if n, ok := g.store.(changeNotifier); ok {
 		storeChanged = n.Changed()
 	}
+	var storeFailed <-chan struct{}
+	if n, ok := g.store.(failureNotifier); ok {
+		storeFailed = n.WatchFailed()
+	}
 	var syncTick <-chan time.Time
 	if g.mode != ModeOverridden && !g.synced() {
 		t := time.NewTicker(syncPollInterval)
@@ -598,7 +628,7 @@ func (g *Guard) Run(ctx context.Context) error {
 		syncTick = t.C
 	}
 
-	var settle, retry timer
+	var settle, settleMax, retry timer
 	tick := g.newTimer(timerTick, EvaluateInterval)
 	stop := func(t *timer) {
 		if *t != nil {
@@ -607,6 +637,7 @@ func (g *Guard) Run(ctx context.Context) error {
 		}
 	}
 	defer stop(&settle)
+	defer stop(&settleMax)
 	defer stop(&retry)
 	defer stop(&tick)
 	timerC := func(t timer) <-chan time.Time {
@@ -632,14 +663,23 @@ func (g *Guard) Run(ctx context.Context) error {
 			backoff = RetryInitial
 			stop(&settle)
 			settle = g.newTimer(timerSettle, SettleDelay)
+			if settleMax == nil {
+				settleMax = g.newTimer(timerSettleMax, SettleMax)
+			}
 		case <-storeChanged:
 			// Only a fault that stopped delivery here asks for an evaluation:
 			// this replica's own writes also arrive here.
 			if g.onStoreChange(ctx) {
 				request()
 			}
+		case <-storeFailed:
+			request()
 		case <-timerC(settle):
 			settle = nil
+			stop(&settleMax)
+			request()
+		case <-timerC(settleMax):
+			settleMax = nil // settle still runs: the last event needs its own evaluation
 			request()
 		case <-timerC(retry):
 			retry = nil

@@ -432,3 +432,11 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+// The spec's grace period for an unknown guard state. Longer would keep
+// delivering for longer without knowing that the policies are in force.
+func TestGuardGrace(t *testing.T) {
+	if guardGrace != 2*time.Minute {
+		t.Fatalf("guardGrace = %s, want 2m", guardGrace)
+	}
+}

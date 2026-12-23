@@ -126,7 +126,7 @@ func TestReplicaFaultStopsEveryReplica(t *testing.T) {
 		}},
 		{"it stays stopped for as long as the fault lasts", func(t *testing.T, c *fakeAPI, r pair) {
 			for range 10 {
-				c.advance(RetryMax + evaluateTimeout + 2*flushTimeout)
+				c.advance(RetryMax + SettleMax + evaluateTimeout + 2*flushTimeout)
 				r.b.want(t, "b during the fault", StateUnknown, false)
 				r.a.want(t, "a during the fault", StateConfirmedBad, false)
 			}
@@ -314,8 +314,233 @@ func TestGuardRunReactsToStoreAndTick(t *testing.T) {
 	waitFor(t, "the next tick", func() bool { return len(ft.ticks) == 1 })
 
 	a.probes(labelledAdmitted)
+	n = calls()
 	a.Evaluate(context.Background())
 	waitFor(t, "b to stop on the store event", func() bool { _, ok := b.Allows(); return !ok })
+	waitFor(t, "an evaluation without waiting for a timer", func() bool { return calls() > n })
+}
+
+// b's guard-state watch breaks, then a stores a fault. No timer fires in b.
+func TestGuardWithBrokenStoreWatch(t *testing.T) {
+	c := newFakeAPI(t)
+	forbidden := apierrors.NewForbidden(cmGR, "", errors.New("no"))
+	stateOnly := func(r k8stesting.ListRestrictions) bool {
+		return r.Fields.String() == "metadata.name="+guardStateName
+	}
+	a := c.replica()
+	a.want(t, "a starts", StateVerified, true)
+
+	var broken atomic.Bool
+	stops := make(chan func(), 100)
+	c.cs.PrependWatchReactor("configmaps", func(act k8stesting.Action) (bool, watch.Interface, error) {
+		r := act.(k8stesting.WatchAction).GetWatchRestrictions()
+		if r.Fields.String() != "metadata.name="+guardStateName {
+			return false, nil, nil
+		}
+		if broken.Load() {
+			return true, nil, forbidden
+		}
+		fw := watch.NewRaceFreeFake()
+		stops <- fw.Stop
+		return true, fw, nil
+	})
+	c.cs.PrependReactor("list", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		return broken.Load() && stateOnly(act.(k8stesting.ListAction).GetListRestrictions()), nil, forbidden
+	})
+	b := c.replica()
+	useFakeTimers(&env{g: b.Guard})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- b.Run(ctx) }()
+	defer stopRun(t, cancel, done)
+	waitFor(t, "b verified", func() bool { return b.State().State == StateVerified })
+
+	a.probes(labelledAdmitted)
+	a.Evaluate(context.Background())
+	broken.Store(true)
+	(<-stops)()
+	waitFor(t, "b to stop", func() bool { _, ok := b.Allows(); return !ok })
+	if st, _ := b.s.Stored(); len(st.Faults) != 0 {
+		t.Fatal("the cache saw the fault: this test proves nothing")
+	}
+}
+
+// Events closer together than SettleDelay must not put off evaluations for
+// good: the replica's fault would expire at the others while it still sees it.
+func TestGuardRunEvaluatesDuringSteadyEvents(t *testing.T) {
+	e := newEnv(t, enforced)
+	ft := useFakeTimers(e)
+	defer runGuard(t, e)()
+	waitFor(t, "the first evaluation", func() bool { return e.g.State().State == StateVerified })
+	for round := 1; round <= 2; round++ {
+		var last *fakeTimer
+		for range 3 {
+			e.w.changed <- struct{}{}
+			last = ft.next(t, timerSettle)
+		}
+		if n := len(ft.caps); n != 1 {
+			t.Fatalf("round %d: %d limits started, want 1 from the first event", round, n)
+		}
+		limit := <-ft.caps
+		if limit.d != SettleMax || limit.isStopped() {
+			t.Fatalf("round %d: limit %s stopped %v, want %s running", round, limit.d, limit.isStopped(), SettleMax)
+		}
+		n := e.probeCalls()
+		limit.fire()
+		waitFor(t, "the evaluation at the limit", func() bool { return e.probeCalls() == n+1 })
+		if last.isStopped() {
+			t.Fatal("the last event lost its own evaluation")
+		}
+		if round == 2 {
+			last.fire()
+			waitFor(t, "the settled evaluation", func() bool { return e.probeCalls() == n+2 })
+		}
+	}
+	e.w.changed <- struct{}{}
+	ft.next(t, timerSettle).fire()
+	waitFor(t, "the limit to stop once settled", (<-ft.caps).isStopped)
+}
+
+// A probe with a wrong outcome counts although a later one ran out of time.
+func TestObservedAdmissionSurvivesTimeout(t *testing.T) {
+	c := newFakeAPI(t)
+	r := c.replica()
+	r.want(t, "start", StateVerified, true)
+	r.p.mu.Lock()
+	r.p.res, r.p.err = ProbeResult{Labelled: pAdmitted}, context.DeadlineExceeded
+	r.p.mu.Unlock()
+	r.want(t, "timed out", StateConfirmedBad, false)
+	st, _, err := c.replica().s.Load(context.Background())
+	if err != nil || len(st.Faults) != 1 {
+		t.Fatalf("other replicas see faults %v (%v), want one", st.Faults, err)
+	}
+}
+
+// The API server answers just as the time runs out.
+func TestProbeKeepsAnswerAtDeadline(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error // the answer
+		kind int   // the probe it answers, in order
+		got  func(ProbeResult) ProbeOutcome
+		want ProbeOutcome
+	}{
+		{"labelled admitted", nil, 1, func(r ProbeResult) ProbeOutcome { return r.Labelled }, pAdmitted},
+		{"canary denied", denied(metav1.StatusReasonForbidden, 403, "no"), 3,
+			func(r ProbeResult) ProbeOutcome { return r.Canary }, pDenied},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			cs.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				calls++
+				if calls == tc.kind {
+					cancel()
+					return true, &corev1.Pod{}, tc.err
+				}
+				if ctx.Err() != nil {
+					return true, nil, ctx.Err()
+				}
+				return true, &corev1.Pod{}, nil
+			})
+			res, _ := NewDryRunProber(cs, testNS, PauseImage).Probe(ctx)
+			if got := tc.got(res); got != tc.want {
+				t.Fatalf("outcome = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A replica whose probes pass again withdraws its fault even while its own
+// cache disagrees with the live objects, or the move fails.
+func TestPassingProbesWithdrawFault(t *testing.T) {
+	tests := []struct {
+		name string
+		arm  func(c *fakeAPI, a *replica)
+	}{
+		{"stale cache", func(_ *fakeAPI, a *replica) { a.Guard.w = staleWatcher{a.Guard.w} }},
+		{"server time unavailable", func(c *fakeAPI, _ *replica) { c.serverNow.Store(time.Time{}.Unix()) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFakeAPI(t)
+			a := c.replica()
+			a.probes(labelledAdmitted)
+			a.want(t, "a sees the fault", StateConfirmedBad, false)
+			a.probes(probesPass)
+			tc.arm(c, a)
+			a.Evaluate(context.Background())
+			if a.State().State == StateVerified {
+				t.Fatal("a is verified: this test proves nothing")
+			}
+			st, _, err := c.replica().s.Load(context.Background())
+			if err != nil || len(st.Faults) != 0 {
+				t.Fatalf("faults = %v (%v), want none", st.Faults, err)
+			}
+		})
+	}
+}
+
+// staleWatcher's cache still lacks the creators ConfigMap.
+type staleWatcher struct{ AdmissionWatcher }
+
+func (staleWatcher) Creators() (*corev1.ConfigMap, bool) { return nil, false }
+
+// The probe is inconclusive and the cache does not show another replica's
+// fault yet: there must be no grace period.
+func TestNoGraceWithUnseenFault(t *testing.T) {
+	e := newEnv(t, enforced)
+	e.g.Evaluate(context.Background())
+	e.s.mu.Lock()
+	e.s.stored.Faults, e.s.lagging = map[string]string{"other": "v1"}, true
+	e.s.mu.Unlock()
+	e.probe(ProbeResult{Labelled: pInc(classTimeout), Unlabelled: pAsDesigned, Canary: pAdmitted}, nil)
+	e.g.Evaluate(context.Background())
+	if _, ok := e.g.Allows(); ok {
+		t.Fatalf("delivers during another replica's fault: %+v", e.g.State())
+	}
+}
+
+// deadlines records how long the calls of an evaluation may take.
+type deadlines struct {
+	*fakeProber
+	*fakeStore
+	probe, mark time.Duration
+}
+
+func left(ctx context.Context) time.Duration {
+	d, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return time.Until(d)
+}
+
+func (d *deadlines) Probe(ctx context.Context) (ProbeResult, error) {
+	d.probe = left(ctx)
+	return d.fakeProber.Probe(ctx)
+}
+
+func (d *deadlines) MarkBad(ctx context.Context, fault bool) error {
+	d.mark = left(ctx)
+	return d.fakeStore.MarkBad(ctx, fault)
+}
+
+func TestEvaluationIsBounded(t *testing.T) {
+	e := newEnv(t, enforced)
+	e.probe(labelledAdmitted, nil)
+	d := &deadlines{fakeProber: e.p, fakeStore: e.s}
+	e.g.p, e.g.store = d, d
+	e.g.Evaluate(context.Background())
+	if d.probe <= 0 || d.probe > evaluateTimeout {
+		t.Errorf("probes may take %s, want a limit of at most %s", d.probe, evaluateTimeout)
+	}
+	if d.mark <= 0 || d.mark > flushTimeout {
+		t.Errorf("the marker write may take %s, want a limit of at most %s", d.mark, flushTimeout)
+	}
 }
 
 // The marker write fails, the store recovers during the next evaluation, and

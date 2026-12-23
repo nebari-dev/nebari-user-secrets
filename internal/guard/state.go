@@ -99,6 +99,7 @@ type ConfigMapStateStore struct {
 	namespace string
 	replica   string // random, so a restarted replica is a new one
 	changed   chan struct{}
+	failed    chan struct{}
 	inf       cache.SharedIndexInformer
 }
 
@@ -117,7 +118,7 @@ func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMap
 		},
 	}
 	inf := cache.NewSharedIndexInformer(cache.ToListWatcherWithWatchListSemantics(lw, c), &corev1.ConfigMap{}, 0, cache.Indexers{})
-	s := &ConfigMapStateStore{c: c, namespace: namespace, replica: rand.Text(), changed: make(chan struct{}, 1), inf: inf}
+	s := &ConfigMapStateStore{c: c, namespace: namespace, replica: rand.Text(), changed: make(chan struct{}, 1), failed: make(chan struct{}, 1), inf: inf}
 	notify := func() {
 		select {
 		case s.changed <- struct{}{}:
@@ -129,12 +130,24 @@ func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMap
 		AddFunc:    func(any) { notify() },
 		UpdateFunc: func(_, _ any) { notify() },
 	})
+	// SetWatchErrorHandlerWithContext fails only on a started informer.
+	_ = inf.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
+		cache.DefaultWatchErrorHandler(ctx, r, err)
+		select {
+		case s.failed <- struct{}{}:
+		default:
+		}
+	})
 	return s
 }
 
 // Changed signals that the stored state was created or updated. Like
 // InformerWatcher.Changed, it coalesces.
 func (s *ConfigMapStateStore) Changed() <-chan struct{} { return s.changed }
+
+// WatchFailed signals that the watch failed, so the cache may miss another
+// replica's fault. It coalesces too.
+func (s *ConfigMapStateStore) WatchFailed() <-chan struct{} { return s.failed }
 
 // Start runs the informer until ctx is done. It returns once it is started, not
 // once it is synced; use Synced.

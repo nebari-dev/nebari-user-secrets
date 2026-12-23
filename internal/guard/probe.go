@@ -204,7 +204,9 @@ func (p *DryRunProber) Probe(ctx context.Context) (ProbeResult, error) {
 
 	for _, kind := range []probeKind{probeLabelled, probeUnlabelled, probeCanary} {
 		err := p.create(ctx, kind)
-		if ctx.Err() != nil {
+		// An answer from the API server counts even if ctx ended meanwhile.
+		var answer apierrors.APIStatus
+		if ctx.Err() != nil && err != nil && !errors.As(err, &answer) {
 			span.RecordError(ctx.Err())
 			return res, ctx.Err()
 		}

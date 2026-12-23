@@ -1408,16 +1408,19 @@ func (f *fakeTimer) isStopped() bool { f.mu.Lock(); defer f.mu.Unlock(); return 
 func (f *fakeTimer) fire() { f.c <- time.Time{} }
 
 // fakeTimers records every timer Run makes, in order.
-type fakeTimers struct{ made, ticks chan *fakeTimer }
+type fakeTimers struct{ made, ticks, caps chan *fakeTimer }
 
 // useFakeTimers replaces the guard's timers; call it before Run.
 func useFakeTimers(e *env) *fakeTimers {
-	ft := &fakeTimers{made: make(chan *fakeTimer, 64), ticks: make(chan *fakeTimer, 64)}
+	ft := &fakeTimers{made: make(chan *fakeTimer, 64), ticks: make(chan *fakeTimer, 64), caps: make(chan *fakeTimer, 64)}
 	e.g.newTimer = func(k timerKind, d time.Duration) timer {
 		tm := &fakeTimer{kind: k, d: d, c: make(chan time.Time, 1)}
-		if k == timerTick {
+		switch k {
+		case timerTick:
 			ft.ticks <- tm
-		} else {
+		case timerSettleMax:
+			ft.caps <- tm
+		default:
 			ft.made <- tm
 		}
 		return tm
@@ -1703,9 +1706,10 @@ func TestRunTimingInvariants(t *testing.T) {
 	}{
 		{name: "SettleDelay is longer than the API server's policy refresh", ok: SettleDelay > apiServerPolicyRefresh},
 		{name: "RetryInitial >= SettleDelay: no retry probes inside the settle window", ok: RetryInitial >= SettleDelay},
+		{name: "SettleMax is longer than SettleDelay", ok: SettleMax > SettleDelay},
 		{name: "RetryMax >= RetryInitial", ok: RetryMax >= RetryInitial},
 		{name: "a live fault is refreshed before it expires",
-			ok: FaultTTL > RetryMax+evaluateTimeout+2*flushTimeout},
+			ok: FaultTTL > RetryMax+SettleMax+evaluateTimeout+2*flushTimeout},
 		{name: "the probes fit in an evaluation", ok: evaluateTimeout > 3*probeTimeout},
 		{name: "RetryMax < EvaluateInterval: a bad state retries sooner than the verified tick",
 			ok: RetryMax < EvaluateInterval},
