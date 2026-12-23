@@ -45,6 +45,10 @@ func helmTemplate(t *testing.T, sets ...string) (string, error) {
 	for _, s := range sets {
 		args = append(args, "--set", s)
 	}
+	return runHelm(args...)
+}
+
+func runHelm(args ...string) (string, error) {
 	var out, errb bytes.Buffer
 	cmd := exec.Command("helm", args...)
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -297,6 +301,31 @@ func TestValidateFails(t *testing.T) {
 				t.Fatal("render succeeded, want failure")
 			case tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr):
 				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A map where a list belongs renders into the creators ConfigMap, which takes
+// effect at once, while the pods refuse the config.
+func TestValidateRefusesMapsForLists(t *testing.T) {
+	const hub = `"username":"system:serviceaccount:jupyterhub:hub"`
+	tests := []struct {
+		name, value, wantErr string
+	}{
+		{"apps", `registry.apps={"x":{"id":"jupyter"}}`, "registry.apps must be a list"},
+		{"creators", `registry.creators={"x":{` + hub + `}}`, "registry.creators must be a list"},
+		{"workloads", `registry.apps=[{"id":"jupyter","workloads":{"x":{}}}]`, "workloads must be a list"},
+		{"creator apps", `registry.creators=[{` + hub + `,"namespaces":["x"],"apps":{"x":"jupyter"}}]`, "must be lists"},
+		{"creator namespaces", `registry.creators=[{` + hub + `,"namespaces":{"x":"y"},"apps":["jupyter"]}]`,
+			"must be lists"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := runHelm("template", "user-secrets", chartDir, "--namespace", releaseNS,
+				"-f", valuesFile, "--set-json", tc.value)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
 		})
 	}

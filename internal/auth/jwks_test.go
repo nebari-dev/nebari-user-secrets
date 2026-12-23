@@ -152,6 +152,12 @@ func TestJWKSKeySet(t *testing.T) {
 		{name: "garbage token rejected without fetch", start: []signer{a}, steps: []step{
 			{token: func(*testing.T) string { return "nope" }, wantErr: true, hits: 0},
 		}},
+		{name: "a key of an unsupported type does not hide the others", start: []signer{a}, steps: []step{
+			{token: good(a), mutate: func(j *jwksServer) {
+				j.body = []byte(strings.Replace(string(j.body), `"keys":[`,
+					`"keys":[{"kty":"AKP","alg":"ML-DSA-65","kid":"x","pub":"AA"},null,7,`, 1))
+			}, hits: 1},
+		}},
 		{name: "invalid JWKS body errors", start: []signer{a}, steps: []step{
 			{token: good(a), mutate: func(j *jwksServer) { j.body = []byte("{not json") }, wantErr: true, hits: 1},
 		}},

@@ -5,6 +5,9 @@ applied, before any new pod checks the registry, so refuse here whatever
 registry.Load refuses. */ -}}
 {{- $label := "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" -}}
 {{- with omit .Values.registry "apps" "creators" -}}{{- fail (printf "registry has unknown fields: %s" (keys . | join ", ")) -}}{{- end -}}
+{{- range $name, $value := .Values.registry -}}
+  {{- if and $value (not (kindIs "slice" $value)) -}}{{- fail (printf "registry.%s must be a list" $name) -}}{{- end -}}
+{{- end -}}
 {{- range $name, $value := .Values.limits | default dict -}}
   {{- if lt (float64 $value) 0.0 -}}{{- fail (printf "limits.%s must not be negative" $name) -}}{{- end -}}
 {{- end -}}
@@ -14,6 +17,7 @@ registry.Load refuses. */ -}}
   {{- with omit . "id" "workloads" -}}{{- fail (printf "registry.apps has unknown fields: %s" (keys . | join ", ")) -}}{{- end -}}
   {{- if has .id $apps -}}{{- fail (printf "registry.apps has %q twice" .id) -}}{{- end -}}
   {{- $apps = append $apps .id -}}
+  {{- if and .workloads (not (kindIs "slice" .workloads)) -}}{{- fail (printf "registry.apps %q workloads must be a list" .id) -}}{{- end -}}
   {{- range .workloads | default list -}}
     {{- with omit . "namespace" "serviceAccount" -}}{{- fail (printf "registry.apps workloads has unknown fields: %s" (keys . | join ", ")) -}}{{- end -}}
     {{- range list .namespace .serviceAccount -}}
@@ -31,6 +35,7 @@ registry.Load refuses. */ -}}
   {{- if has $user $creators -}}{{- fail (printf "registry.creators has %q twice" $user) -}}{{- end -}}
   {{- $creators = append $creators $user -}}
   {{- if or (not .namespaces) (not .apps) -}}{{- fail (printf "registry.creators %q needs at least one namespace and one app" $user) -}}{{- end -}}
+  {{- if not (and (kindIs "slice" .namespaces) (kindIs "slice" .apps)) -}}{{- fail (printf "registry.creators %q namespaces and apps must be lists" $user) -}}{{- end -}}
   {{- range concat (slice (splitList ":" $user) 2) .namespaces -}}
     {{- if not (regexMatch $label (toString .)) -}}{{- fail (printf "registry.creators %q: %q is not a DNS label" $user (toString .)) -}}{{- end -}}
   {{- end -}}

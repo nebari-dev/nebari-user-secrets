@@ -203,12 +203,20 @@ func (k *JWKSKeySet) fetch(ctx context.Context) (map[string]jose.JSONWebKey, err
 	if len(body) > maxJWKSBytes {
 		return nil, errors.New("jwks response too large")
 	}
-	var set jose.JSONWebKeySet
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, errors.New("jwks parse failed")
 	}
 	keys := make(map[string]jose.JSONWebKey, len(set.Keys))
-	for _, key := range set.Keys {
+	for _, raw := range set.Keys {
+		// One by one: go-jose refuses a whole set that has one key of a type it
+		// does not support, which would lock everybody out.
+		var key jose.JSONWebKey
+		if key.UnmarshalJSON(raw) != nil {
+			continue
+		}
 		if key.KeyID != "" && key.IsPublic() && key.Valid() && (key.Use == "" || key.Use == "sig") {
 			keys[key.KeyID] = key
 		}
