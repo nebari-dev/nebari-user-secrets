@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -562,9 +563,18 @@ func TestHTTPResolveClient(t *testing.T) {
 		},
 		{name: "200 empty array", status: 200, body: `{"secrets":[]}`, wantSecrets: []model.ResolvedSecret{}},
 		{name: "200 missing array", status: 200, body: `{}`, wantErr: errBadResponse},
-		{name: "200 not json", status: 200, body: `nope`, wantErr: errBadResponse},
-		{name: "200 bad base64", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":"!!"}]}`,
+		{name: "200 not json", status: 200, body: `nope SENTINEL`, wantErr: errBadResponse},
+		{name: "200 bad base64", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":"!!SENTINEL"}]}`,
 			wantErr: errInvalidResponse},
+		{name: "200 other-case key is not a second array", status: 200,
+			body:        `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":"YQ=="}],"SECRETS":[{"env":"NEBARI_SECRET_B"}]}`,
+			wantSecrets: []model.ResolvedSecret{{Env: "NEBARI_SECRET_A", Value: []byte("a")}}},
+		{name: "200 repeated key does not mix entries", status: 200,
+			body:    `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":"YQ=="}],"secrets":[{"env":"NEBARI_SECRET_B"}]}`,
+			wantErr: errInvalidResponse},
+		{name: "200 null array", status: 200, body: `{"secrets":null}`, wantErr: errBadResponse},
+		{name: "200 body over the limit", status: 200, body: `{"pad":"` + strings.Repeat("x", maxBody) + `","secrets":[]}`,
+			wantErr: errBadResponse},
 		{name: "200 absent value", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A"}]}`,
 			wantErr: errInvalidResponse},
 		{name: "200 null value", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":null}]}`,
@@ -633,6 +643,93 @@ func TestHTTPResolveClient(t *testing.T) {
 				t.Fatalf("error leaks a token or value: %v", err)
 			}
 		})
+	}
+}
+
+// TestResolveErrorsQuoteNoResponse answers with broken HTTP that holds the
+// token or a value. net/http quotes such bytes in its errors, so neither
+// .status nor a span may repeat them; the attempt is still retried.
+func TestResolveErrorsQuoteNoResponse(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	tests := []struct{ name, raw string }{
+		{"status line", "HTTP/1.1 " + testToken + "\r\n\r\n"},
+		{"protocol", testToken + " 200 OK\r\n\r\n"},
+		{"header", "HTTP/1.1 200 OK\r\n{\"value_b64\":\"SENTINEL\"}\r\n\r\n"},
+		{"content length", "HTTP/1.1 200 OK\r\nContent-Length: SENTINEL\r\n\r\n"},
+		{"location", "HTTP/1.1 302 Found\r\nLocation: http://%zzBearer " + testToken + "\r\nContent-Length: 0\r\n\r\n"},
+		{"chunk size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nSENTINEL\r\n"},
+		{"trailer", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nSENTINEL\r\n\r\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			url, ca := tlsServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = conn.Write([]byte(tt.raw))
+				_ = conn.Close()
+			})
+			c, err := NewHTTPResolveClient(url, ca)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tokenPath := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenPath, []byte(testToken), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := len(rec.Ended())
+			status, ok, err := fetch(context.Background(), c, tokenPath, NewFileWriter(t.TempDir()), 200*time.Millisecond,
+				realClock{}, retryPolicy{first: 20 * time.Millisecond, max: 20 * time.Millisecond})
+			if ok || err != nil || !strings.HasPrefix(status, "error unreachable ") || calls.Load() < 2 {
+				t.Fatalf("status = %q ok = %v err = %v calls = %d, want unreachable after retries", status, ok, err, calls.Load())
+			}
+			if strings.Contains(status, "SENTINEL") {
+				t.Errorf("status quotes the response: %q", status)
+			}
+			recorded := 0
+			for _, sp := range rec.Ended()[before:] {
+				for _, ev := range sp.Events() {
+					recorded++
+					if s := fmt.Sprint(ev); strings.Contains(s, "SENTINEL") {
+						t.Errorf("span event quotes the response: %s", s)
+					}
+				}
+			}
+			if recorded == 0 {
+				t.Error("no error recorded on a span, so the span check proves nothing")
+			}
+		})
+	}
+}
+
+// TestClientTransport pins the settings that decide whom the token goes to.
+func TestClientTransport(t *testing.T) {
+	pemBytes := selfSignedPEM(t)
+	c, err := NewHTTPResolveClient("https://user-secrets.ns.svc:8443/api/v1/resolve", writeCA(t, pemBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := c.hc.Transport.(*http.Transport)
+	if tr.Proxy != nil {
+		t.Error("the client uses a proxy")
+	}
+	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 || tr.ForceAttemptHTTP2 {
+		t.Error("the client may use HTTP/2")
+	}
+	if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 || tr.TLSClientConfig.InsecureSkipVerify {
+		t.Errorf("min TLS version = %#x, skip verify = %v", tr.TLSClientConfig.MinVersion, tr.TLSClientConfig.InsecureSkipVerify)
+	}
+	want := x509.NewCertPool()
+	want.AppendCertsFromPEM(pemBytes)
+	if !want.Equal(tr.TLSClientConfig.RootCAs) {
+		t.Error("the client trusts more than the bundle")
 	}
 }
 

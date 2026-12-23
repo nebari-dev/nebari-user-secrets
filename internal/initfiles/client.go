@@ -104,16 +104,47 @@ func NewHTTPResolveClient(rawURL, caFile string) (*HTTPResolveClient, error) {
 	}, nil
 }
 
-type resolveBody struct {
-	Secrets *[]struct {
-		Env      string  `json:"env"`
-		ValueB64 *string `json:"value_b64"`
-	} `json:"secrets"`
+type resolveEntry struct {
+	Env      string  `json:"env"`
+	ValueB64 *string `json:"value_b64"`
+}
+
+// errNoValidResponse replaces an error whose text may quote the response.
+var errNoValidResponse = errors.New("no valid HTTP response")
+
+// safeError returns the part of a request error that is fit for .status and
+// the logs. net/http quotes response bytes in its parse errors (a bad status
+// line, header, Location or trailer), and those could hold the token or a
+// value, so only errors that never do are passed on: a failed connection or
+// certificate check, a timeout, and a connection closed early.
+func safeError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	for _, known := range []error{context.Canceled, io.EOF, io.ErrUnexpectedEOF, http.ErrSchemeMismatch} {
+		if errors.Is(err, known) {
+			return known
+		}
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return certErr
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return netErr
+	}
+	return errNoValidResponse
 }
 
 // Resolve posts the token and returns the decoded secrets. A non-200 answer is
-// an *APIError; a network failure is returned as is. No error carries the
-// token or a value.
+// an *APIError; a network failure is reduced by safeError. No error carries
+// the token or a value.
 func (c *HTTPResolveClient) Resolve(ctx context.Context, token string) ([]model.ResolvedSecret, error) {
 	ctx, span := otel.Tracer("nebari-user-secrets").Start(ctx, "initfiles.HTTPResolveClient.Resolve")
 	defer span.End()
@@ -132,23 +163,27 @@ func (c *HTTPResolveClient) resolve(ctx context.Context, token string) ([]model.
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, safeError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
-		return nil, fmt.Errorf("read resolve response: %w", err)
+		return nil, fmt.Errorf("read resolve response: %w", safeError(err))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, apiError(resp.StatusCode, body)
 	}
-	var rb resolveBody
-	if err := json.Unmarshal(body, &rb); err != nil || rb.Secrets == nil {
+	// The key is matched exactly and its value decoded once. Decoding into a
+	// struct would match "SECRETS" too, and a second array would reuse the
+	// first one's entries, giving one secret's value to another name.
+	var top map[string]json.RawMessage
+	var entries []resolveEntry
+	if json.Unmarshal(body, &top) != nil || json.Unmarshal(top["secrets"], &entries) != nil || entries == nil {
 		// The decoder's message may quote body bytes, so it is not wrapped.
 		return nil, errBadResponse
 	}
-	out := make([]model.ResolvedSecret, 0, len(*rb.Secrets))
-	for i, s := range *rb.Secrets {
+	out := make([]model.ResolvedSecret, 0, len(entries))
+	for i, s := range entries {
 		if s.ValueB64 == nil {
 			return nil, fmt.Errorf("%w: secret %d has no value", errInvalidResponse, i)
 		}

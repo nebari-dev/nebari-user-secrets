@@ -32,8 +32,8 @@ var execve = syscall.Exec
 // is already set in environ, even to an empty value, is never replaced. A
 // value containing a NUL byte cannot be an environment variable: it is skipped
 // and its name written to stderr. When .status does not report success,
-// or is missing, one warning line goes to stderr and the command still runs. No
-// message carries a value.
+// or is missing, nothing is exported, one warning line goes to stderr and the
+// command still runs. No message carries a value.
 //
 // It returns an error wrapping ErrUsage when argv is not "-- <cmd> [args]",
 // one wrapping exec.ErrNotFound when the command is not found, and the exec
@@ -44,22 +44,25 @@ func ExecWithEnv(dir string, argv []string, environ []string, stderr io.Writer) 
 	}
 	// Warn before the lookup, so a missing command does not hide the reason
 	// the secrets are missing.
-	warnStatus(dir, stderr)
+	delivered := checkStatus(dir, stderr)
 	cmd := argv[1:]
 	path, err := exec.LookPath(cmd[0])
 	if err != nil {
 		return fmt.Errorf("%s: %w", envName, err)
 	}
-	env := append(slices.Clone(environ), secretEnv(dir, environ, stderr)...)
+	env := slices.Clone(environ)
+	if delivered {
+		env = append(env, secretEnv(dir, environ, stderr)...)
+	}
 	if err := execve(path, cmd, env); err != nil {
 		return fmt.Errorf("%s: exec %s: %w", envName, cmd[0], err)
 	}
 	return nil
 }
 
-// warnStatus writes one warning line when .status is missing, unreadable or
-// does not start with "ok ".
-func warnStatus(dir string, stderr io.Writer) {
+// checkStatus reports whether .status says the delivery succeeded. When it is
+// missing, unreadable or does not start with "ok ", one warning line is written.
+func checkStatus(dir string, stderr io.Writer) bool {
 	b, err := os.ReadFile(filepath.Join(dir, statusFile))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -73,7 +76,10 @@ func warnStatus(dir string, stderr io.Writer) {
 			line = statusFile + " is empty"
 		}
 		_, _ = fmt.Fprintf(stderr, "%s: warning: secrets not delivered: %s\n", envName, oneLine(line))
+	default:
+		return true
 	}
+	return false
 }
 
 // secretEnv returns NAME=value entries for the valid secret files in dir that
