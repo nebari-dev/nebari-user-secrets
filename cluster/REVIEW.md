@@ -50,7 +50,7 @@ Unrelated pods, scheduler bindings, kubelet status updates and kubelet token min
   for verb in patch update; do can $verb pods --subresource=ephemeralcontainers; done
   ```
 
-  Write subresources with `--subresource`: `can-i create pods/exec` asks about a pod named `exec`, and answers `no` for someone who can exec into every pod. Add any other custom resource whose controller creates pods in that namespace.
+  Write subresources with `--subresource`: `can-i create pods/exec` asks about a pod named `exec`, and answers `no` for someone who can exec into every pod. Add any other custom resource whose controller creates pods in that namespace. The script also misses rules limited by `resourceNames`, such as `patch` on only the hub's Deployment: look for those with `kubectl auth can-i --list --as=<user> -n <creator namespace>`.
 - Only admins may hold `pods/exec` or `pods/attach` in a namespace whose pods receive secrets. Either one lets its holder read the delivered files in any user's pod there, and the policies do not cover them. The built-in `edit` role grants both. Check each non-admin principal with access to those namespaces with the `exec` and `attach` line above, using the consumer namespace.
 
 ## Namespace
