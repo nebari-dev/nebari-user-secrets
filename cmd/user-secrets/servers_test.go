@@ -192,6 +192,46 @@ func TestAPIServers(t *testing.T) {
 	}
 }
 
+// A server that still finishes a request does not keep another one accepting.
+func TestShutdownAllAtOnce(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	start := func(h http.HandlerFunc) (*http.Server, string) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &http.Server{Handler: h, ReadHeaderTimeout: time.Second}
+		go func() { _ = s.Serve(ln) }()
+		return s, ln.Addr().String()
+	}
+	busy, busyAddr := start(func(http.ResponseWriter, *http.Request) { close(entered); <-release })
+	idle, idleAddr := start(func(http.ResponseWriter, *http.Request) {})
+	go func() {
+		if resp, err := http.Get("http://" + busyAddr); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	<-entered
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		shutdownAll(context.Background(), busy, idle)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		c, err := net.Dial("tcp", idleAddr)
+		if err != nil {
+			break
+		}
+		_ = c.Close()
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("the idle server still accepts while the busy one finishes")
+		}
+	}
+	close(release)
+	<-done
+}
+
 // TestResolveServerLimits: what one client can make the resolve server log, and
 // how many connections it holds.
 func TestResolveServerLimits(t *testing.T) {

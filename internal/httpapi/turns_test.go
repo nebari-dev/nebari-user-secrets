@@ -168,7 +168,7 @@ func TestManagementOneRequestPerUser(t *testing.T) {
 	for range maxPerUser {
 		go func() { codes <- call("alice").Code }()
 	}
-	<-entered
+	recv(t, entered)
 	waitUsers(t, h.turns, "alice", maxPerUser)
 	rr := call("alice")
 	if body, _ := io.ReadAll(rr.Body); rr.Code != http.StatusServiceUnavailable || string(body) != "{\"error\":\"busy\"}\n" {
@@ -179,12 +179,24 @@ func TestManagementOneRequestPerUser(t *testing.T) {
 	}
 	close(release)
 	for range maxPerUser {
-		if c := <-codes; c != http.StatusOK {
+		if c := recv(t, codes); c != http.StatusOK {
 			t.Fatalf("a waiting request got %d", c)
 		}
 	}
 	if peak.Load() != 1 {
 		t.Fatalf("%d requests of one user ran at once", peak.Load())
+	}
+}
+
+// recv receives from c, or fails the test after 10 s.
+func recv[T any](t *testing.T, c <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatal("waited 10 s")
+		panic("unreachable")
 	}
 }
 
