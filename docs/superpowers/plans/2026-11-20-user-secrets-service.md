@@ -1,5 +1,7 @@
 # nebari-user-secrets Service Implementation Plan
 
+> **2026-12-23:** Tier 3 always blocks now. The non-blocking mode described in Slice 8 is gone; see the change of that date in the CI spec.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Implementers never commit, push or open PRs; the controller does that at each slice's Checkpoint.
 
 **Goal:** Build the nebari-user-secrets service, init binary, injector, chart and cluster bundle, and prove them end to end on kind with a test consumer.

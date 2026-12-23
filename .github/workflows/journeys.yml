@@ -154,7 +154,7 @@ jobs:
                       or ((.metadata.name | IN($ours[])) and .status.sync.status != "Synced"))
                   | "\(.metadata.name) \(.status.sync.status)/\(.status.health.status)")') || pending="cannot list Applications"
             if [[ -z "$pending" ]]; then
-              kubectl -n argocd get applications
+              kubectl -n argocd get applications || true
               break
             fi
             if ((SECONDS >= deadline)); then

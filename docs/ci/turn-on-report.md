@@ -48,11 +48,11 @@ The work is a chain of plain PRs, each based on the branch of the one before it.
 
 ## Tier 3 time and size
 
-**Release run on NIC `v0.20.0`, blocking, both journeys passed.** Run [51421669862](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/51421669862), 2026-12-23, whole job about 9 min 7 s: deploy 366 s, image 64, seed 2, register 18 and 25, converge 10, journeys 37. This is the figure to plan with. It used deploy-nebari-action v0.3.0; Tier 3 has since moved to v0.4.0.
+**Release run on NIC `v0.20.0`, blocking, both journeys passed.** Run [51421669862](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/51421669862), 2026-12-23, whole job about 9 min 7 s: deploy 366 s, image 64, seed 2, register 18 and 25, converge 10, journeys 37. It used deploy-nebari-action v0.3.0. Run [51424670269](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/51424670269) the same day used v0.4.0, as Tier 3 does now, and passed in 11 min 55 s, with 478 s for the deploy. Plan with 9 to 12 minutes.
 
-The older runs, and this one, ran on short-lived scratch branches that were deleted afterwards. A `workflow_dispatch` run needs the workflow on the default branch, and `journeys.yml` is not there yet, so each scratch branch added a `push` trigger for itself. The release runs' branches changed nothing else. The proof run's branch also replaced the gate step with fixed outputs: NIC `de81b11`, blocking.
+All runs in this section ran on short-lived scratch branches that were deleted afterwards. A `workflow_dispatch` run needs the workflow on the default branch, and `journeys.yml` is not there yet, so each scratch branch added a `push` trigger for itself. The release runs' branches changed nothing else. The proof run's branch also replaced the gate step with fixed outputs: NIC `de81b11`, blocking.
 
-Tier 3 runs on `ubuntu-latest`. In all of them the deploy step is `nebari-dev/deploy-nebari-action` v0.3.0, which replaced `action-nebari-sandbox` v3.0.0 during this slice (the sandbox cannot deploy NIC v0.15.0 or later: it waits for a MetalLB namespace NIC no longer creates).
+Tier 3 runs on `ubuntu-latest`. The deploy step is `nebari-dev/deploy-nebari-action` (v0.4.0 in run 51424670269, v0.3.0 in the others), which replaced `action-nebari-sandbox` v3.0.0 during this slice (the sandbox cannot deploy NIC v0.15.0 or later: it waits for a MetalLB namespace NIC no longer creates).
 
 **Proof run on the #787 merge commit (`de81b11`), full run with the journeys.** Run [45651421474](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/45651421474), attempt 2, 2026-11-25. Step durations from the jobs API:
 
@@ -92,13 +92,13 @@ Platform bring-up up to our install is the first six rows: 426 s, about 7 minute
 | [45651421474](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/45651421474) attempt 1 | `de81b11` | NIC's own deploy failed: "Failed to install Argo CD: context deadline exceeded" | 29 min 6 s |
 | [45651421474](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/45651421474) attempt 2 | `de81b11` | green | 11 min 26 s |
 
-One of six NIC deploys on the deploy action (the four runs above and the two release runs) failed inside NIC's Argo CD install, before any of our steps. That is a small sample, but it is the main risk of requiring `tier3`: a platform failure would remove a good PR from the queue.
+One of seven NIC deploys on the deploy action (the four runs above and the three release runs) failed inside NIC's Argo CD install, before any of our steps. That is a small sample, but it is the main risk of requiring `tier3`: a platform failure would remove a good PR from the queue.
 
 The second risk is the step that finds the NIC release. If the GitHub API cannot say which release is latest, or that release does not contain #787, `tier3` fails: it never passes by skipping. The step retries for about two minutes (6 attempts, 5 to 25 s apart), so a short API outage is unlikely to remove a PR.
 
 ## Queue throughput
 
-Measured job times (PR #8, run [45629281918](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/45629281918)): `tier1` 3 min 25 s, `tier2-e2e` 8 min 3 s, `tier2-policy` 1 min 28 s to 1 min 46 s. Tier 3: about 9 minutes on a NIC release (v0.20.0 run above), 11.5 when NIC is built from source.
+Measured job times (PR #8, run [45629281918](https://github.com/nebari-dev/nebari-user-secrets/actions/runs/45629281918)): `tier1` 3 min 25 s, `tier2-e2e` 8 min 3 s, `tier2-policy` 1 min 28 s to 1 min 46 s. Tier 3: 9 to 12 minutes (the two v0.20.0 runs above).
 
 The queue checks every PR separately, on top of the ones ahead of it. The merge size only limits how many checked PRs reach `main` together ("Merge limits do not combine `merge_group` builds", same GitHub page), so it saves no runs. The checks of one PR run in parallel, so it takes as long as Tier 3: 9 to 12 minutes.
 
