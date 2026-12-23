@@ -623,7 +623,7 @@ type SecretStore interface {
 	RecordDelivery(ctx context.Context, ownerSub string, s model.DeliveryStatus) error // rate-limited per app
 	Deliveries(ctx context.Context, ownerSub string) ([]model.DeliveryStatus, error)
 }
-func NewKubernetesSecretStore(c kubernetes.Interface, namespace string) *KubernetesSecretStore
+func NewKubernetesSecretStore(c kubernetes.Interface, namespace string, clock func() time.Time) *KubernetesSecretStore // clock drives the delivery-status rate limit
 
 // internal/crypto
 type KeyEncryptionKey interface {
@@ -631,8 +631,11 @@ type KeyEncryptionKey interface {
 	Wrap(ctx context.Context, dek []byte, ownerSub string) (model.WrappedKey, error)        // under the primary key
 	Unwrap(ctx context.Context, w model.WrappedKey, ownerSub string) ([]byte, error)       // under w.KEKID
 }
-func NewKubernetesKEK(c kubernetes.Interface, namespace string, records RecordLister) *KubernetesKEK // bootstrap rules in "Storage"
+func NewKubernetesKEK(c kubernetes.Interface, namespace string, records RecordLister, audit KeyAuditor) *KubernetesKEK // bootstrap rules in "Storage"
 type RecordLister interface{ AnyRecords(ctx context.Context) (bool, error) }
+type KeyAuditor interface { // satisfied by AuditSink
+	KeyEvent(ctx context.Context, event, ownerSub, actor, detail string)
+}
 func NewSealer(k KeyEncryptionKey, rand io.Reader) *Sealer
 func (s *Sealer) NewDataKey(ctx context.Context, ownerSub string) (model.WrappedKey, error)
 func (s *Sealer) Seal(ctx context.Context, rec *model.OwnerRecord, name string, value []byte) ([]byte, error)
@@ -654,6 +657,7 @@ type AuditSink interface {
 	ResolveDenied(ctx context.Context, pod model.PodIdentity, reason string)
 	SecretWrite(ctx context.Context, ownerSub, actorSub, secret, action string)
 	GuardChanged(ctx context.Context, state, mode, reason string)
+	KeyEvent(ctx context.Context, event, ownerSub, actor, detail string)
 }
 func NewSlogAuditSink(l *slog.Logger) *SlogAuditSink
 

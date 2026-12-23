@@ -138,16 +138,16 @@ func TestTamperedWrappedKeyFails(t *testing.T) {
 	}
 }
 
-func TestUnknownKEKDistinctFromDecrypt(t *testing.T) {
+func TestMissingKEKDistinctFromDecrypt(t *testing.T) {
 	s := newTestSealer(t)
 	rec := newRecord(t, s, "sub-a")
 	rec.DataKey.KEKID = "gone"
 	_, err := s.Open(context.Background(), rec, model.SecretEntry{Name: "n", Sealed: make([]byte, 40)})
-	if !errors.Is(err, ErrUnknownKEK) || errors.Is(err, ErrDecrypt) {
-		t.Fatalf("got %v, want ErrUnknownKEK only", err)
+	if !errors.Is(err, ErrKEKUnavailable) || errors.Is(err, ErrDecrypt) {
+		t.Fatalf("got %v, want ErrKEKUnavailable only", err)
 	}
-	if _, err := s.Rewrap(context.Background(), rec); !errors.Is(err, ErrUnknownKEK) {
-		t.Fatalf("Rewrap got %v, want ErrUnknownKEK", err)
+	if _, err := s.Rewrap(context.Background(), rec); !errors.Is(err, ErrKEKUnavailable) {
+		t.Fatalf("Rewrap got %v, want ErrKEKUnavailable", err)
 	}
 }
 
@@ -368,7 +368,7 @@ func TestMemoryKEKPrimaryAndWrap(t *testing.T) {
 	if _, err := kek.PrimaryID(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := kek.Wrap(ctx, testKey(5), "a"); !errors.Is(err, ErrUnknownKEK) {
+	if _, err := kek.Wrap(ctx, testKey(5), "a"); !errors.Is(err, ErrKEKUnavailable) {
 		t.Fatalf("Wrap with unknown primary: %v", err)
 	}
 }

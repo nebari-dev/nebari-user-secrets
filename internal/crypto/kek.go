@@ -14,12 +14,15 @@ import (
 // key, wrong associated data, tampering or short input. It carries no detail.
 var ErrDecrypt = errors.New("decrypt_failed")
 
-// ErrUnknownKEK is returned when a record names a master key id the
-// KeyEncryptionKey does not hold. It is distinct from ErrDecrypt so callers can
-// tell "key gone" from "data bad".
-var ErrUnknownKEK = errors.New("unknown_kek")
+// ErrKEKUnavailable is returned when the master key cannot be loaded or a
+// required key id is not held. It is distinct from ErrDecrypt so callers can
+// tell "key gone" from "data bad". The service fails closed on it (503
+// kek_unavailable); it never generates a replacement key.
+var ErrKEKUnavailable = errors.New("kek_unavailable")
 
-// KeyEncryptionKey wraps and unwraps data keys under a master key.
+// KeyEncryptionKey wraps and unwraps data keys under a master key. Every
+// method returns ErrKEKUnavailable when the key it needs is not held or cannot
+// be read; Unwrap returns ErrDecrypt when the key is held but does not open w.
 type KeyEncryptionKey interface {
 	PrimaryID(ctx context.Context) (string, error)
 	// Wrap wraps dek under the primary master key.

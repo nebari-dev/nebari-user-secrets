@@ -19,7 +19,7 @@ Contracts are documented in `docs/architecture/contracts.md`. Changing a contrac
 ## Conventions
 
 - Layout is `cmd/<binary>` plus `internal/<pkg>`.
-- OpenTelemetry: every exported function in `internal/` that takes a `context.Context` starts a span from `otel.Tracer("nebari-user-secrets")` named `<package>.<Function>`. Errors go to `span.RecordError`. Pure value helpers without a ctx are exempt.
+- OpenTelemetry: every exported function in `internal/` that takes a `context.Context` starts a span from `otel.Tracer("nebari-user-secrets")` named `<package>.<Function>`. Errors go to `span.RecordError`. Pure value helpers without a ctx are exempt, and so are `internal/audit`'s leaf logging calls.
 - Logging: `slog` JSON only in `cmd/` and `internal/httpapi`. Audit events go through `AuditSink`.
 - No value, token or data key appears in any log, audit line, error message, response or pod spec.
 - Go tests are table-driven. Constructors take interfaces and return concrete types.
