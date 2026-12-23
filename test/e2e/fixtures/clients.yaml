@@ -2,6 +2,7 @@
 # NetworkPolicy admits to 8444 and forwards its own :8444 to the service, so
 # the tests reach the management API through an admitted pod. workload-client
 # sits in a registered workload namespace, which must not reach 8444.
+# ${SOCAT_IMAGE} is filled in from ci/pins.env by setup.sh.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -22,7 +23,7 @@ metadata:
 spec:
   containers:
     - name: socat
-      image: alpine/socat:1.8.1.1
+      image: ${SOCAT_IMAGE}
       args:
         - TCP-LISTEN:8444,fork,reuseaddr
         - TCP:user-secrets.us-system.svc:8444
@@ -37,5 +38,5 @@ metadata:
 spec:
   containers:
     - name: socat
-      image: alpine/socat:1.8.1.1
+      image: ${SOCAT_IMAGE}
       command: ["sleep", "infinity"]

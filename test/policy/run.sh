@@ -2,10 +2,11 @@
 # Spike: exercise the user-secrets admission policies on a throwaway kind cluster.
 set -u
 cd "$(dirname "$0")"
-export KUBECONFIG=$PWD/kubeconfig
 SVC=${SVC_NS:-secrets-svc}
 K="kubectl"
-PAUSE=registry.k8s.io/pause:3.10
+source ../../ci/load-pins.sh || exit 1
+export KUBECONFIG=$PWD/kubeconfig
+PAUSE=$PAUSE_IMAGE
 PASS=0; FAIL=0
 
 expect() { # expect allow|deny <name> <msg-substring-or-empty> -- cmd...

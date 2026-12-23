@@ -248,13 +248,14 @@ func TestVerifyAfterKeyRotation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	keys := oidc.NewRemoteKeySet(context.Background(), srv.URL)
-	v := NewSessionVerifier(keys, []string{issPublic}, spaClient, func() time.Time { return fixedNow })
+	c := &clock{t: fixedNow}
+	v := NewSessionVerifier(NewJWKSKeySet(srv.URL, srv.Client(), c.now), []string{issPublic}, spaClient, c.now)
 
 	if _, err := v.Verify(context.Background(), sign(t, jose.RS256, keyA, "kid-a", baseClaims())); err != nil {
 		t.Fatalf("token A: %v", err)
 	}
 	useB.Store(true)
+	c.add(time.Minute) // a new key is looked up only so often
 	if _, err := v.Verify(context.Background(), sign(t, jose.RS256, keyB, "kid-b", baseClaims())); err != nil {
 		t.Fatalf("token B after rotation: %v", err)
 	}

@@ -1,7 +1,10 @@
 # Build the user-secrets and user-secrets-init binaries.
 # The builder always runs on the build host and cross-compiles for the target
 # platform, so multi-arch builds need no QEMU emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+# GO_BUILDER_IMAGE comes from ci/pins.env (the Makefile passes it); this default
+# is checked against the pin by test/journeys/catalog.
+ARG GO_BUILDER_IMAGE=golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3
+FROM --platform=$BUILDPLATFORM ${GO_BUILDER_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -18,7 +21,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
     go build -trimpath -o /out/user-secrets-init ./cmd/user-secrets-init
 
-# Digest from: docker buildx imagetools inspect gcr.io/distroless/static:nonroot
+# RUNTIME_IMAGE in ci/pins.env; checked against it by test/journeys/catalog.
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 COPY --from=builder /out/user-secrets /user-secrets

@@ -26,7 +26,7 @@ The same goes for the injector, a `MutatingWebhookConfiguration` named `user-sec
 
 The policies run after every mutating webhook, so they decide on the pod as the injector left it.
 
-Unrelated pods, scheduler bindings, kubelet status updates and kubelet token minting all pass in the test matrix on every tested version. A CEL evaluation error in policy A would deny the requests it matches, which is why the service runs a canary probe and the matrix will run in CI once the repo has CI.
+Unrelated pods, scheduler bindings, kubelet status updates and kubelet token minting all pass in the test matrix on every tested version. A CEL evaluation error in policy A would deny the requests it matches, which is why the service runs a canary probe and the matrix runs in CI on every pull request.
 
 ## Preconditions
 

@@ -2,35 +2,37 @@
 # End-to-end cluster for the installable service: kind us-e2e with Calico (so
 # NetworkPolicy is enforced), cert-manager and trust-manager with NIC's values,
 # NIC's cluster CA and trust bundle (rendered from the vendored templates for
-# certificate.type: letsencrypt), a static HTTPS JWKS server and the chart.
+# certificate.type: letsencrypt), Keycloak with the test realm and the chart.
 #
 # Usage: setup.sh up|down. Uses $IMG (already in the local docker store; see
-# make image-load). Kubeconfig: .kube/e2e. Test key: test/e2e/.tmp/.
+# make image-load). Kubeconfig: .kube/e2e. Rendered manifests: test/e2e/.tmp/.
 set -euo pipefail
 
 CLUSTER=us-e2e
-NODE_IMAGE=kindest/node:v1.34.3
-# Calico v3.32.3, manifest from the release tag:
-CALICO_VERSION=v3.32.3
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Versions (KIND_NODE_IMAGE, CALICO_VERSION, GATEWAY_API_VERSION,
+# CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE,
+# SOCAT_IMAGE) and the checksums and image digests that go with them come from
+# ci/pins.env.
+source "$ROOT/ci/load-pins.sh"
+NODE_IMAGE=$KIND_NODE_IMAGE
+# Calico manifest from the release tag:
 CALICO_MANIFEST="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
-CALICO_SHA256=3db4c55514b678be853be49b8cb102bed0a00bc0343eec05ac191652dc7211e0
 # NIC's cert-manager values set config.enableGatewayAPI, and cert-manager
 # refuses to start without the Gateway API CRDs. NIC gets them from Envoy
 # Gateway v1.9.1 (pkg/argocd/templates/apps/envoy-gateway.yaml), which builds
-# against sigs.k8s.io/gateway-api v1.6.1; install that release's standard CRDs.
-GATEWAY_API_VERSION=v1.6.1
+# against sigs.k8s.io/gateway-api GATEWAY_API_VERSION; install that release's
+# standard CRDs.
 GATEWAY_API_MANIFEST="https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
-GATEWAY_API_SHA256=24d931f22abd8e40c973264319ead7cfa09d0fb7716b7ab1ee2ff174cb063a73
-# Chart versions pinned by NIC at de81b11 (pkg/argocd/templates/apps/*.yaml).
+# cert-manager and trust-manager chart versions are the ones NIC pins.
 JETSTACK_REPO=https://charts.jetstack.io
-CERT_MANAGER_VERSION=v1.17.2
-TRUST_MANAGER_VERSION=v0.22.1
 
 SERVICE_NS=us-system
 LANDING_NS=nebari-system
-KID=e2e-1
+KEYCLOAK_NS=e2e-keycloak
+# The realm's discovery document, as the service and the tests see it.
+KEYCLOAK_ISSUER=https://keycloak.$KEYCLOAK_NS.svc:8443/realms/nebari
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 E2E="$ROOT/test/e2e"
 TMP="$E2E/.tmp"
 FIXTURES="$E2E/fixtures"
@@ -53,8 +55,8 @@ wait_for() {
   done
 }
 
-# apply_verified <url> <sha256>: applies a remote manifest whose checksum
-# matches; update the checksum together with the version.
+# apply_verified <url> <sha256> [sed script]: applies a remote manifest whose
+# checksum matches, edited by the script.
 apply_verified() {
   local f
   mkdir -p "$TMP"
@@ -62,8 +64,36 @@ apply_verified() {
   # Chained, so a mismatch stops the apply even where set -e is off.
   curl -fsSL --retry 3 --max-time 120 -o "$f" "$1" &&
     echo "$2  $f" | sha256sum --check --quiet &&
+    sed -i -e "${3:-}" "$f" &&
     kubectl apply --server-side -f "$f" >/dev/null &&
     rm -f "$f"
+}
+
+# chart_verified <chart> <version> <sha256>: downloads a Jetstack chart, checks
+# it and prints its path.
+chart_verified() {
+  local f="$TMP/$1-$2.tgz"
+  mkdir -p "$TMP"
+  curl -fsSL --retry 3 --max-time 120 -o "$f" "$JETSTACK_REPO/charts/$1-$2.tgz" &&
+    echo "$3  $f" | sha256sum --check --quiet &&
+    echo "$f"
+}
+
+# check_images_pinned fails if a pod runs an image without a digest, other than
+# the service under test and those the kind node image brings.
+check_images_pinned() {
+  local images
+  images=$(kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')
+  if [[ -z "$images" ]]; then
+    echo "no pods to check for pinned images" >&2
+    return 1
+  fi
+  local node='registry\.k8s\.io/(coredns/coredns|etcd|kube-(apiserver|controller-manager|proxy|scheduler))|docker\.io/kindest/local-path-(provisioner|helper)'
+  images=$(sort -u <<<"$images" | grep -vE "@sha256:|^($node):[^/]*\$" | grep -vxF "$IMG" || true)
+  if [[ -n "$images" ]]; then
+    echo "images without a digest in ci/pins.env: $images" >&2
+    return 1
+  fi
 }
 
 create_cluster() {
@@ -85,7 +115,10 @@ EOF
 
 install_calico() {
   log "installing Calico $CALICO_VERSION"
-  apply_verified "$CALICO_MANIFEST" "$CALICO_SHA256"
+  apply_verified "$CALICO_MANIFEST" "$CALICO_SHA256" "
+    s|\(/calico/cni:$CALICO_VERSION\)\$|\1@$CALICO_CNI_DIGEST|
+    s|\(/calico/kube-controllers:$CALICO_VERSION\)\$|\1@$CALICO_KUBE_CONTROLLERS_DIGEST|
+    s|\(/calico/node:$CALICO_VERSION\)\$|\1@$CALICO_NODE_DIGEST|"
   kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
   kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
   kubectl wait --for=condition=Ready nodes --all --timeout=300s
@@ -96,11 +129,19 @@ install_cert_manager() {
   log "installing Gateway API $GATEWAY_API_VERSION CRDs"
   apply_verified "$GATEWAY_API_MANIFEST" "$GATEWAY_API_SHA256"
   log "installing cert-manager $CERT_MANAGER_VERSION and trust-manager $TRUST_MANAGER_VERSION with NIC's values"
-  helm upgrade --install cert-manager cert-manager --repo "$JETSTACK_REPO" --version "$CERT_MANAGER_VERSION" \
-    --namespace cert-manager --create-namespace \
+  local chart
+  chart=$(chart_verified cert-manager "$CERT_MANAGER_VERSION" "$CERT_MANAGER_CHART_SHA256")
+  helm upgrade --install cert-manager "$chart" --namespace cert-manager --create-namespace \
+    --set "image.digest=$CERT_MANAGER_CONTROLLER_DIGEST" \
+    --set "webhook.image.digest=$CERT_MANAGER_WEBHOOK_DIGEST" \
+    --set "cainjector.image.digest=$CERT_MANAGER_CAINJECTOR_DIGEST" \
+    --set "acmesolver.image.digest=$CERT_MANAGER_ACMESOLVER_DIGEST" \
+    --set "startupapicheck.image.digest=$CERT_MANAGER_STARTUPAPICHECK_DIGEST" \
     -f "$FIXTURES/nic/values/cert-manager/base.yaml" --wait --timeout 5m
-  helm upgrade --install trust-manager trust-manager --repo "$JETSTACK_REPO" --version "$TRUST_MANAGER_VERSION" \
-    --namespace cert-manager \
+  chart=$(chart_verified trust-manager "$TRUST_MANAGER_VERSION" "$TRUST_MANAGER_CHART_SHA256")
+  helm upgrade --install trust-manager "$chart" --namespace cert-manager \
+    --set "image.digest=$TRUST_MANAGER_DIGEST" \
+    --set "defaultPackageImage.digest=$TRUST_MANAGER_PACKAGE_DIGEST" \
     -f "$FIXTURES/nic/values/trust-manager/base.yaml" --wait --timeout 5m
 }
 
@@ -116,27 +157,32 @@ install_nic_ca() {
   wait_for "nebari-trust-bundle in $LANDING_NS" 180 kubectl -n "$LANDING_NS" get configmap nebari-trust-bundle
 }
 
-# gen_key writes the signing key (kept across runs) and its public JWKS.
-gen_key() {
+# install_keycloak deploys Keycloak (start-dev, realm imported from
+# fixtures/keycloak/realm.json, whose test passwords are fixture values, not
+# secrets) with a certificate from NIC's CA issuer, and the kc-client pod the
+# tests request tokens from. It returns once the realm's discovery document
+# answers from inside the cluster with the in-cluster issuer.
+install_keycloak() {
+  log "deploying Keycloak ($KEYCLOAK_IMAGE) with the nebari test realm"
   mkdir -p "$TMP"
-  if [[ ! -f "$TMP/signing-key.pem" ]]; then
-    log "generating the test signing key in $TMP"
-    (umask 077 && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$TMP/signing-key.pem" 2>/dev/null)
-  fi
-  local n
-  n=$(openssl rsa -in "$TMP/signing-key.pem" -noout -modulus | cut -d= -f2 | xxd -r -p | basenc --base64url -w0 | tr -d '=')
-  jq -n --arg kid "$KID" --arg n "$n" \
-    '{keys: [{kty: "RSA", use: "sig", alg: "RS256", kid: $kid, n: $n, e: "AQAB"}]}' >"$TMP/jwks.json"
-}
-
-install_jwks() {
-  log "deploying the HTTPS JWKS server"
-  gen_key
-  kubectl apply -f "$FIXTURES/jwks.yaml"
-  kubectl -n e2e-keycloak create configmap jwks-keys --from-file=jwks.json="$TMP/jwks.json" \
+  # Images come from ci/pins.env only; render them into the manifest.
+  sed -e "s|\${KEYCLOAK_IMAGE}|$KEYCLOAK_IMAGE|g" -e "s|\${CURL_IMAGE}|$CURL_IMAGE|g" \
+    "$FIXTURES/keycloak/keycloak.yaml" >"$TMP/keycloak.yaml"
+  # cert-manager's webhook can refuse the Certificate for a few seconds after
+  # install, as trust-manager's does in install_nic_ca, so retry.
+  wait_for "cert-manager webhook to admit the Keycloak manifests" 120 kubectl apply -f "$TMP/keycloak.yaml"
+  kubectl -n "$KEYCLOAK_NS" create configmap keycloak-realm --from-file=nebari.json="$FIXTURES/keycloak/realm.json" \
     --dry-run=client -o yaml | kubectl apply -f -
-  kubectl -n e2e-keycloak wait --for=condition=Ready certificate/jwks-tls --timeout=180s
-  kubectl -n e2e-keycloak rollout status deployment/jwks --timeout=180s
+  kubectl -n "$KEYCLOAK_NS" wait --for=condition=Ready certificate/keycloak-tls --timeout=180s
+  kubectl -n "$KEYCLOAK_NS" rollout status deployment/keycloak --timeout=300s
+  kubectl -n "$KEYCLOAK_NS" wait --for=condition=Ready pod/kc-client --timeout=180s
+  log "waiting for the realm's discovery document from kc-client"
+  local wk=$KEYCLOAK_ISSUER/.well-known/openid-configuration
+  wait_for "$wk from kc-client" 180 kubectl -n "$KEYCLOAK_NS" exec kc-client -- \
+    curl -sSf --max-time 10 --cacert /etc/nebari/trust/ca-certificates.crt "$wk"
+  kubectl -n "$KEYCLOAK_NS" exec kc-client -- \
+    curl -sSf --max-time 10 --cacert /etc/nebari/trust/ca-certificates.crt "$wk" |
+    jq -e --arg iss "$KEYCLOAK_ISSUER" '.issuer == $iss' >/dev/null
 }
 
 # install_consumer creates the registered workload namespaces (e2e-workload,
@@ -190,7 +236,7 @@ apply_bundle() {
 
 install_clients() {
   log "starting the landing proxy and the workload client"
-  kubectl apply -f "$FIXTURES/clients.yaml"
+  sed "s|\${SOCAT_IMAGE}|$SOCAT_IMAGE|g" "$FIXTURES/clients.yaml" | kubectl apply -f -
   kubectl -n "$LANDING_NS" wait --for=condition=Ready pod/landing-proxy --timeout=180s
   kubectl -n e2e-workload wait --for=condition=Ready pod/workload-client --timeout=180s
 }
@@ -201,12 +247,13 @@ case "${1:-}" in
     install_calico
     install_cert_manager
     install_nic_ca
-    install_jwks
+    install_keycloak
     install_consumer
     install_chart
     apply_bundle
     restart_service
     install_clients
+    check_images_pinned
     log "ready: KUBECONFIG=$KUBECONFIG"
     ;;
   down)
