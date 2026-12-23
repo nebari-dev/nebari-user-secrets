@@ -149,8 +149,8 @@ func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMap
 // InformerWatcher.Changed, it coalesces.
 func (s *ConfigMapStateStore) Changed() <-chan struct{} { return s.changed }
 
-// WatchFailed signals that the watch failed, so the cache may miss another
-// replica's fault. It coalesces too.
+// WatchFailed signals that the watch failed or was opened again, so the cache
+// may have missed another replica's fault. It coalesces too.
 func (s *ConfigMapStateStore) WatchFailed() <-chan struct{} { return s.failed }
 
 // Start runs the informer until ctx is done. It returns once it is started, not

@@ -209,14 +209,16 @@ func TestGuardWithBrokenWatch(t *testing.T) {
 	tests := []struct {
 		name       string
 		err        error // from the watch
+		asEvent    bool  // the watch opens and err is its first event
 		readable   bool  // the API still answers GETs
 		wantState  string
 		wantAllows bool // at first; never after the grace period
 	}{
-		{"objects still readable: the change is found", forbidden, true, StateConfirmedBad, false},
-		{"too many requests", errThrottled, true, StateConfirmedBad, false},
-		{"connection refused", errRefused, true, StateConfirmedBad, false},
-		{"objects unreadable: unknown, for the grace period only", forbidden, false, StateUnknown, true},
+		{"objects still readable: the change is found", forbidden, false, true, StateConfirmedBad, false},
+		{"too many requests", errThrottled, false, true, StateConfirmedBad, false},
+		{"too many requests, as an event", errThrottled, true, true, StateConfirmedBad, false},
+		{"connection refused", errRefused, false, true, StateConfirmedBad, false},
+		{"objects unreadable: unknown, for the grace period only", forbidden, false, false, StateUnknown, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -229,6 +231,11 @@ func TestGuardWithBrokenWatch(t *testing.T) {
 			c.cs.PrependWatchReactor(res, func(k8stesting.Action) (bool, watch.Interface, error) {
 				if broken.Load() {
 					refused.Add(1)
+					if tc.asEvent {
+						fw := watch.NewRaceFreeFake()
+						fw.Error(&errThrottled.ErrStatus)
+						return true, fw, nil
+					}
 					return true, nil, tc.err
 				}
 				fw := watch.NewRaceFreeFake()

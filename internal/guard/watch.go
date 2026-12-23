@@ -116,15 +116,13 @@ func (w *InformerWatcher) informer(c kubernetes.Interface, example runtime.Objec
 	return inf
 }
 
-// openWatch opens a watch and calls failed if that fails. The reflector retries
-// a refused connection and a 429 in a loop, without calling its watch error
-// handler (client-go v0.35.0 tools/cache/reflector.go:536-549).
-func openWatch(failed func(), open func() (watch.Interface, error)) (watch.Interface, error) {
-	w, err := open()
-	if err != nil {
-		failed()
-	}
-	return w, err
+// openWatch opens a watch and calls opened, also when that failed. The reflector
+// retries a refused connection and a 429 in a loop, without calling its watch
+// error handler (client-go v0.35.0 tools/cache/reflector.go:536-549), and does
+// the same for a 429 sent as the first event of a watch that did open.
+func openWatch(opened func(), open func() (watch.Interface, error)) (watch.Interface, error) {
+	defer opened()
+	return open()
 }
 
 // Start runs the informers until ctx is done. It returns once they are started,
@@ -138,7 +136,7 @@ func (w *InformerWatcher) Start(ctx context.Context) {
 }
 
 // Changed signals that a watched object was added, updated or deleted, or that
-// a watch failed. The
+// a watch failed or was opened again. The
 // channel is buffered with capacity 1 and sent to without blocking, so events
 // coalesce.
 func (w *InformerWatcher) Changed() <-chan struct{} { return w.changed }
