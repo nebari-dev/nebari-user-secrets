@@ -136,15 +136,22 @@ func decodeReview(t *testing.T, rec *httptest.ResponseRecorder) *admissionv1.Adm
 	return out.Response
 }
 
-// TestWebhookAlwaysAllows: an object the injector cannot handle, or an
-// injector that cannot mutate, is admitted without a patch and with a
-// warning, and the log line names the failure but not the pod's contents.
-func TestWebhookAlwaysAllows(t *testing.T) {
+type panicMutator struct{}
+
+func (panicMutator) Mutate(*corev1.Pod) (*corev1.Pod, error) { panic(podMarker) }
+
+// TestWebhookFailureIsNotAnAnswer: an object the injector cannot handle, or an
+// injector that cannot mutate, gets 503, so the API server applies the entry's
+// failurePolicy and a strict pod never starts without its secrets. The log
+// line names the failure but not the pod's contents.
+func TestWebhookFailureIsNotAnAnswer(t *testing.T) {
 	tests := []struct {
 		name string
 		cfg  inject.Config
+		m    PodMutator // replaces the injector when set
 		raw  []byte
 	}{
+		{name: "panic", m: panicMutator{}},
 		{name: "malformed object", cfg: injectCfg, raw: []byte(`{"metadata": {"labels": 7}, "x": "` + podMarker + `"}`)},
 		{name: "spec of the wrong type", cfg: injectCfg, raw: []byte(`{"metadata":{"labels":{"nebari.dev/user-secrets":"true"},"annotations":{"m":"` + podMarker + `"}},"spec":"` + podMarker + `"}`)},
 		{name: "decode error that would quote the input", cfg: injectCfg,
@@ -158,13 +165,14 @@ func TestWebhookAlwaysAllows(t *testing.T) {
 				raw = mustJSON(t, webhookPod(true))
 			}
 			var logs bytes.Buffer
-			h := NewWebhookHandler(inject.NewInjector(tt.cfg), slog.New(slog.NewJSONHandler(&logs, nil)))
-			resp := review(t, h, raw)
-			if resp.Patch != nil || resp.PatchType != nil {
-				t.Errorf("patch = %s (type %v), want none", resp.Patch, resp.PatchType)
+			m := tt.m
+			if m == nil {
+				m = inject.NewInjector(tt.cfg)
 			}
-			if len(resp.Warnings) != 1 || !strings.Contains(resp.Warnings[0], "without secret delivery") {
-				t.Errorf("warnings = %q, want one saying the pod is admitted without secret delivery", resp.Warnings)
+			h := NewWebhookHandler(m, slog.New(slog.NewJSONHandler(&logs, nil)))
+			rec := postReview(h, webhookPath, reviewBody(t, raw))
+			if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != `{"error":"injector_unavailable"}` {
+				t.Errorf("answer = %d %s, want 503 injector_unavailable", rec.Code, rec.Body)
 			}
 			if !strings.Contains(logs.String(), `"level":"ERROR"`) || !strings.Contains(logs.String(), string(reviewUID)) {
 				t.Errorf("want an error log line naming the review uid, got %s", logs.String())

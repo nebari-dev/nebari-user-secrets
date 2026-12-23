@@ -238,7 +238,7 @@ No `namespaceSelector`: policy B already limits labelled pods to registered name
 
 **Rules.**
 
-- It never denies; every response is `allowed: true`, with a JSON patch or none. Admission decisions stay with policies A and B, which run after it.
+- It never denies; every admission response is `allowed: true`, with a JSON patch or none. A pod it cannot handle gets `503` instead, so the `failurePolicy` decides as for an unreachable injector. Admission decisions stay with policies A and B, which run after it.
 - It never writes a value, never changes the ServiceAccount, labels or annotations, and never reads the owner records.
 - Volume and container names starting with `user-secrets-` are reserved: an existing one is replaced, so a pod cannot pre-seed a volume the init container trusts.
 - It is idempotent: a reinvocation that finds its pieces in place returns no patch, and one that finds a container added by a later webhook mounts the files into it only if it is a named workload container.

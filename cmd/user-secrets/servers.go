@@ -55,7 +55,7 @@ func newAPIServers(v httpapi.Verifier, b backends, reg *registry.Registry, g *gu
 // serve serves both on their listeners and sends each one's result to errc.
 func (s *apiServers) serve(management, resolve net.Listener, errc chan<- error) {
 	limited := limitResolve(resolve, drainTimeout, s.log)
-	go func() { errc <- s.management.ServeTLS(management, "", "") }()
+	go func() { errc <- serveTLSLimited(s.management, management, maxManagementConns) }()
 	go func() { errc <- s.resolve.ServeTLS(limited, "", "") }()
 }
 

@@ -13,7 +13,6 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/inject"
@@ -22,15 +21,11 @@ import (
 // injectPath is the path cluster/webhook.yaml sends admission reviews to.
 const injectPath = "/inject"
 
-// injectWarning is returned to the pod's creator when the injector admits a
-// pod without mutating it because of an error. It names no pod contents.
-const injectWarning = "user-secrets injector: pod admitted without secret delivery after an internal error"
-
 // Webhook limits, for the one port open to any source. maxRequests bounds the
 // reviews in progress, from the start of the body read until the response is
 // written; inside it, maxInFlight bounds concurrent mutations (one review
 // within the shape bounds allocates under 45 MiB and takes under 150 ms,
-// measured, Go 1.26, against a 256Mi limit and 230MiB GOMEMLIMIT; the chart now allows 512Mi and 400MiB).
+// measured, Go 1.26; the chart allows the service 512Mi, with a 400MiB GOMEMLIMIT).
 // maxReviewBytes covers the largest object the API server accepts (3 MiB)
 // with the review around it. bodyReadTimeout bounds a slow sender, and
 // maxReviewDeadline (the API server's own 5 s timeout, cluster/webhook.yaml)
@@ -165,11 +160,11 @@ func checkShape(p *corev1.Pod, extra int) error {
 type shapeKey struct{}
 
 // reviewShape carries the pre-scan's counts of a review to handle, and back
-// the flag handle sets when the review is beyond the shape bounds, so
-// serveReview answers 503 instead of the admission response.
+// the flags handle sets when the review is beyond the shape bounds or handling
+// it failed, so serveReview answers 503 instead of the admission response.
 type reviewShape struct {
 	elements, quantities int
-	refused              bool
+	refused, failed      bool
 }
 
 // bufferedResponse holds the admission webhook's response until serveReview
@@ -213,9 +208,9 @@ type webhookHandler struct {
 
 // NewWebhookHandler returns the injector's mutating admission webhook: POST
 // /inject with an AdmissionReview v1. It never denies: a pod it mutates gets
-// a JSON patch, a pod it leaves unchanged gets no patch at all, and a pod it
-// cannot handle is allowed unchanged with a warning and an error log line
-// that holds no pod contents. A review that arrives while 16 are in
+// a JSON patch, and a pod it leaves unchanged gets no patch at all. A pod it
+// cannot handle gets 503 and an error log line that holds no pod contents. A
+// review that arrives while 16 are in
 // progress, one larger than 3 MiB, one whose body takes more than 4 s, and one
 // that finds all 4 mutation slots busy until its deadline (the API server's
 // timeout query parameter, at most 5 s) get 503, as does a review or pod beyond
@@ -308,6 +303,10 @@ func (h *webhookHandler) serveReview(w http.ResponseWriter, r *http.Request) {
 		h.refuseShape(ctx, w)
 		return
 	}
+	if shape.failed {
+		writeError(w, http.StatusServiceUnavailable, "injector_unavailable")
+		return
+	}
 	buf.copyTo(w)
 }
 
@@ -352,32 +351,33 @@ func (h *webhookHandler) unavailable(ctx context.Context, w http.ResponseWriter,
 }
 
 // handle mutates the pod in req. A pod beyond the shape bounds, before or
-// after injection, is flagged for a 503 instead. The patch writes only the paths the injector changes
+// after injection, or one that cannot be handled, is flagged for a 503 instead:
+// admitting it unchanged would start a strict pod without its secrets. The patch writes only the paths the injector changes
 // (podPatch), so elements it leaves alone, and fields this binary's API types
 // do not know, are never rewritten.
 func (h *webhookHandler) handle(ctx context.Context, req admission.Request) (resp admission.Response) {
 	// admission.Webhook turns a panic into a denial; the injector never denies.
 	defer func() {
 		if p := recover(); p != nil {
-			resp = h.allowUnchanged(ctx, req, "panic", fmt.Errorf("panic of type %T", p))
+			resp = h.fail(ctx, req, "panic", fmt.Errorf("panic of type %T", p))
 		}
 	}()
 	var pod corev1.Pod
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
 		// Decode errors can quote the input; log only their type.
-		return h.allowUnchanged(ctx, req, "decode", fmt.Errorf("%T", err))
+		return h.fail(ctx, req, "decode", fmt.Errorf("%T", err))
 	}
 	// Checked before Mutate too, so Mutate's cost stays bounded.
 	if checkShape(&pod, 0) != nil {
-		return h.flagShape(ctx, req)
+		return h.flagShape(ctx)
 	}
 	out, err := h.m.Mutate(&pod)
 	if err != nil {
-		return h.allowUnchanged(ctx, req, "mutate", err)
+		return h.fail(ctx, req, "mutate", err)
 	}
 	ops, err := podPatch(&pod, out)
 	if err != nil {
-		return h.allowUnchanged(ctx, req, "patch", err)
+		return h.fail(ctx, req, "patch", err)
 	}
 	if len(ops) == 0 {
 		return admission.Allowed("")
@@ -385,7 +385,7 @@ func (h *webhookHandler) handle(ctx context.Context, req admission.Request) (res
 	// The reinvocation sees Mutate's output with the ServiceAccount mount,
 	// and a review that much larger: refuse now what it would refuse.
 	if checkShape(out, saMountItems) != nil || beyondHeadroom(ctx) {
-		return h.flagShape(ctx, req)
+		return h.flagShape(ctx)
 	}
 	return admission.Patched("", ops...)
 }
@@ -399,30 +399,29 @@ func beyondHeadroom(ctx context.Context) bool {
 		s.quantities > maxQuantities-injectQuantityHeadroom)
 }
 
-// flagShape marks the review for a 503 from serveReview. Without the flag in
-// ctx (handle called directly) it admits the pod unchanged with the warning.
-func (h *webhookHandler) flagShape(ctx context.Context, req admission.Request) admission.Response {
+// flagShape marks the review for a 503 from serveReview.
+func (h *webhookHandler) flagShape(ctx context.Context) admission.Response {
 	if s, ok := ctx.Value(shapeKey{}).(*reviewShape); ok {
 		s.refused = true
-		return admission.Allowed("")
 	}
-	return h.allowUnchanged(ctx, req, "shape", errPodShape)
+	return notSent
 }
 
-// allowUnchanged admits the pod without a patch, with a warning for its
-// creator, and logs the failed stage and error with the review's uid and
-// namespace only.
-func (h *webhookHandler) allowUnchanged(ctx context.Context, req admission.Request, stage string, err error) admission.Response {
-	h.logUnchanged(ctx, req.UID, req.Namespace, stage, err)
-	return admission.Allowed("").WithWarnings(injectWarning)
-}
-
-func (h *webhookHandler) logUnchanged(ctx context.Context, uid types.UID, ns, stage string, err error) {
+// fail marks the review for a 503 from serveReview, and logs the failed stage
+// and error with the review's uid and namespace only.
+func (h *webhookHandler) fail(ctx context.Context, req admission.Request, stage string, err error) admission.Response {
 	trace.SpanFromContext(ctx).RecordError(fmt.Errorf("inject %s failed", stage))
-	h.log.LogAttrs(ctx, slog.LevelError, "injector admitted a pod without injection",
-		slog.String("uid", string(uid)),
-		slog.String("namespace", ns),
+	h.log.LogAttrs(ctx, slog.LevelError, "injector could not handle a pod, review not answered",
+		slog.String("uid", string(req.UID)),
+		slog.String("namespace", req.Namespace),
 		slog.String("stage", stage),
 		slog.String("error", err.Error()),
 	)
+	if s, ok := ctx.Value(shapeKey{}).(*reviewShape); ok {
+		s.failed = true
+	}
+	return notSent
 }
+
+// notSent is handle's response to a review that serveReview answers with 503.
+var notSent = admission.Errored(http.StatusServiceUnavailable, errors.New("injector_unavailable"))

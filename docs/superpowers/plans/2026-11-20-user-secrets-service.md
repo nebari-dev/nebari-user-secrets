@@ -1219,7 +1219,7 @@ Task reviews: Task 29 approved (5 Minor parked). Task 30 approved after fix roun
 **Interfaces:**
 - Produces: `func NewWebhookHandler(i *inject.Injector, log *slog.Logger) http.Handler` wrapping `&admission.Webhook{Handler: admission.HandlerFunc(...)}` (controller-runtime v0.23.1 `pkg/webhook/admission/http.go:64`), decoding the pod, calling `Mutate`, returning `admission.PatchResponseFromRaw(req.Object.Raw, mutatedJSON)` or `admission.Allowed("")`; never a denial (an internal error returns `Allowed` with a warning and is logged). `cluster/webhook.yaml` exactly as the spec's injector configuration table.
 
-- [ ] **Step 1: Failing tests:** `TestWebhookAlwaysAllows` (malformed object → allowed, no patch); `TestWebhookPatch` (labelled pod → patch whose application equals `Mutate`'s output); `TestWebhookYAML` (parsed `cluster/webhook.yaml`: two entries, selectors, failure policies, `sideEffects: None`, `reinvocationPolicy: IfNeeded`, `timeoutSeconds: 5`, rules `pods` `CREATE` only).
+- [ ] **Step 1: Failing tests:** `TestWebhookFailureIsNotAnAnswer` (malformed object → 503, so the failure policy applies); `TestWebhookPatch` (labelled pod → patch whose application equals `Mutate`'s output); `TestWebhookYAML` (parsed `cluster/webhook.yaml`: two entries, selectors, failure policies, `sideEffects: None`, `reinvocationPolicy: IfNeeded`, `timeoutSeconds: 5`, rules `pods` `CREATE` only).
 - [ ] **Step 2: Run**: FAIL. **Step 3: Implement.** **Step 4: Run** unit and `make policy-test`: PASS; commit refreshed transcripts.
 
 ### Task 34: Consumer journeys on kind
