@@ -1,0 +1,225 @@
+name: Journeys
+
+# Tier 3: a real Nebari (NIC's local kind provider, deployed by
+# nebari-dev/deploy-nebari-action with test/journeys/nic-config.yaml) with this
+# commit's chart installed through Argo CD, and the journeys of test/journeys
+# against it. The job name is a
+# required check name in the main ruleset (docs/architecture/contracts.md,
+# "Required check names"): renaming it is a contract change.
+#
+# It installs the latest NIC release. cmd/nicgate fails the job if that release
+# lacks NIC_REQUIRED_COMMIT (nebari-infrastructure-core#787, in every release
+# since v0.19.0), because the chart cannot install without it.
+on:
+  pull_request:
+  merge_group:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # An explicit bash shell runs with -eo pipefail, so `go test ... | tee` fails the step.
+    shell: bash
+
+env:
+  # Commit under test, and the merge queue's head and base (empty outside merge_group).
+  COMMIT: ${{ github.sha }}
+  QUEUE_HEAD: ${{ github.event.merge_group.head_sha }}
+  QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+
+jobs:
+  tier3:
+    # Reports as skipped on pull requests: a run takes about 10 minutes, and the
+    # merge queue runs it before a merge.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Load pins
+        # Versions come from ci/pins.env, the only place they are written.
+        # load-pins.sh refuses a line that is not a pin, before any is exported here.
+        run: |
+          source ci/load-pins.sh
+          grep -v '^#' ci/pins.env | grep . >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Resolve the NIC release
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: go run ./test/journeys/cmd/nicgate
+
+      - name: Read the NIC project
+        id: project
+        # NIC names the kind cluster after project_name and keeps the local
+        # GitOps repository at ~/.nic/gitops/<project_name>.
+        run: |
+          project=$(awk '/^project_name:/ {print $2; exit}' test/journeys/nic-config.yaml)
+          : "${project:?test/journeys/nic-config.yaml has no project_name}"
+          {
+            echo "NIC_PROJECT=$project"
+            echo "GITOPS_DIR=$HOME/.nic/gitops/$project"
+          } >> "$GITHUB_ENV"
+          echo "deploy $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+      - name: Deploy Nebari
+        id: deploy
+        uses: nebari-dev/deploy-nebari-action@0156325a933300fe42afd63371b30a28ff6678cd # v0.4.0
+        with:
+          config: test/journeys/nic-config.yaml
+          # Always the gate's release tag; the action downloads that release.
+          nic-version: ${{ steps.gate.outputs.nic-tag }}
+          wait: true
+          # The runner is thrown away, and a failed destroy would fail a good run.
+          destroy: false
+          token: ${{ github.token }}
+      - name: Build the image and load it into the cluster
+        id: image
+        run: |
+          echo "image $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          img="ghcr.io/nebari-dev/nebari-user-secrets:ci-${GITHUB_SHA}"
+          # The pinned kind, by absolute path, whatever else is on PATH. The
+          # kind cluster is named <project_name>; kind-<project_name> is only
+          # its kubectl context.
+          go install "sigs.k8s.io/kind@${KIND_VERSION}"
+          kind="$(go env GOPATH)/bin/kind"
+          "$kind" version
+          make image-load IMG="$img"
+          "$kind" load docker-image "$img" --name "$NIC_PROJECT"
+          echo "USER_SECRETS_IMAGE=$img" >> "$GITHUB_ENV"
+      - name: Seed Keycloak
+        id: seed
+        env:
+          KEYCLOAK_ADMIN_PASSWORD: ${{ steps.deploy.outputs.keycloak-admin-password }}
+        run: |
+          echo "seed $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          bash test/journeys/seed-keycloak.sh
+      - name: Prepare the install
+        id: prepare
+        env:
+          ISSUER_BASE: ${{ steps.deploy.outputs.keycloak-issuer-url }}
+          DOMAIN: ${{ steps.deploy.outputs.domain }}
+        run: |
+          echo "prepare $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          : "${ISSUER_BASE:?the deploy action gave no keycloak-issuer-url}"
+          : "${DOMAIN:?the deploy action gave no domain}"
+          # These go into GITHUB_ENV, where a line break would add a variable.
+          [[ "$ISSUER_BASE" =~ ^https://[a-z0-9.-]+$ && "$DOMAIN" =~ ^[a-z0-9.-]+$ ]] || {
+            echo "::error::unexpected keycloak-issuer-url or domain from the deploy action"
+            exit 1
+          }
+          # The realm's issuer: Keycloak's external URL (KC_HOSTNAME) plus the realm.
+          {
+            echo "KEYCLOAK_ISSUER=${ISSUER_BASE}/realms/nebari"
+            echo "NEBARI_DOMAIN=${DOMAIN}"
+          } >> "$GITHUB_ENV"
+          # The registered workload namespace must exist before the chart
+          # syncs: the chart renders a pod-reader Role into it.
+          kubectl create namespace test-consumer --dry-run=client -o yaml | kubectl apply -f -
+          # The chart as committed, plus the Tier 3 values file its Application names.
+          dir="$RUNNER_TEMP/user-secrets-chart"
+          rm -rf "$dir"
+          cp -r chart "$dir"
+          cp test/journeys/gitops/values-nebari.yaml "$dir/"
+          echo "CHART_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Register the chart
+        id: register-chart
+        run: |
+          echo "register-chart $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          bash test/journeys/register-app.sh user-secrets "$CHART_DIR" test/journeys/gitops/user-secrets.yaml
+      - name: Register the cluster bundle
+        id: register-cluster
+        run: |
+          echo "register-cluster $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          bash test/journeys/register-app.sh user-secrets-cluster cluster test/journeys/gitops/user-secrets-cluster.yaml
+      - name: Platform convergence
+        id: converge
+        # Within 10 minutes: every Argo CD Application Healthy, and ours
+        # (user-secrets, user-secrets-cluster) also Synced. NIC's own
+        # Applications may stay OutOfSync while Healthy (gateway-config,
+        # httproutes and nebari-root did in proof run 45643916686); the full
+        # table is printed either way so those show in the log.
+        run: |
+          echo "converge $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          deadline=$((SECONDS + 600))
+          while :; do
+            pending=$(kubectl -n argocd get applications -o json | jq -r '
+              ["user-secrets", "user-secrets-cluster"] as $ours
+              | ([.items[].metadata.name] as $have | $ours - $have | map("\(.) missing")[]),
+                (.items[]
+                  | select(.status.health.status != "Healthy"
+                      or ((.metadata.name | IN($ours[])) and .status.sync.status != "Synced"))
+                  | "\(.metadata.name) \(.status.sync.status)/\(.status.health.status)")') || pending="cannot list Applications"
+            if [[ -z "$pending" ]]; then
+              kubectl -n argocd get applications || true
+              break
+            fi
+            if ((SECONDS >= deadline)); then
+              kubectl -n argocd get applications || true
+              echo "::error::After 10 minutes, not Healthy (or, for ours, not Synced):"
+              echo "$pending"
+              exit 1
+            fi
+            sleep 10
+          done
+      - name: Journeys
+        id: journeys
+        # KUBECONFIG (from the deploy action), KEYCLOAK_ISSUER, NEBARI_DOMAIN
+        # and JOURNEY_USER/JOURNEY_PASSWORD come from $GITHUB_ENV.
+        run: |
+          echo "journeys $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          # Only the journeys package: the catalog, gate and summary tests under
+          # test/journeys are Tier 1 and run there.
+          go test -tags journeys ./test/journeys -json -count=1 -timeout 30m | tee journeys.json
+      - name: Timing and resources
+        # The deploy action reports neither, so Tier 3 measures its own:
+        # wall time between the steps' start marks, the runner's memory and
+        # disk, and the pods' requests against each node's allocatable.
+        if: ${{ !cancelled() && steps.project.outcome == 'success' }}
+        run: |
+          echo "end $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
+          {
+            echo "| Phase | Seconds |"
+            echo "|---|---|"
+            awk 'NR > 1 { printf "| %s | %d |\n", name, $2 - t } { name = $1; t = $2 }' "$RUNNER_TEMP/tier3-marks"
+          } > "$RUNNER_TEMP/tier3-timing.md"
+          {
+            echo "Runner, after the journeys:"
+            echo '```'
+            free -m
+            df -h / "$RUNNER_TEMP"
+            echo '```'
+            if [[ -n "${KUBECONFIG:-}" ]]; then
+              echo "Pod requests against node allocatable:"
+              echo '```'
+              kubectl describe nodes | sed -n '/^Name:/p;/^Allocatable:/,/^System Info:/p;/^Allocated resources:/,/^Events:/p' || true
+              echo '```'
+            fi
+          } > "$RUNNER_TEMP/tier3-resources.md"
+          # Step summaries cannot be read back through the API; keep a copy in
+          # the job log so the figures can be collected later.
+          cat "$RUNNER_TEMP/tier3-timing.md" "$RUNNER_TEMP/tier3-resources.md"
+
+      - name: Summary
+        if: always()
+        env:
+          NIC_TAG: ${{ steps.gate.outputs.nic-tag }}
+          NIC_COMMIT: ${{ steps.gate.outputs.nic-commit }}
+        run: |
+          args=(--tier 3 --require-pass --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
+            --results journeys.json --nic-tag "$NIC_TAG" --nic-commit "$NIC_COMMIT")
+          if [[ -f "$RUNNER_TEMP/tier3-timing.md" ]]; then
+            args+=(--timing "$(cat "$RUNNER_TEMP/tier3-timing.md")")
+          fi
+          if [[ -f "$RUNNER_TEMP/tier3-resources.md" ]]; then
+            args+=(--resources "$(cat "$RUNNER_TEMP/tier3-resources.md")")
+          fi
+          go run ./test/journeys/cmd/summary "${args[@]}"

@@ -126,7 +126,7 @@ var pinKeys = []string{
 	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
-	"PAUSE_IMAGE", "SANDBOX_ACTION_REF", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
+	"PAUSE_IMAGE", "DEPLOY_ACTION_REF", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
 	"SOCAT_IMAGE",
 	"GO_VERSION",
 	"HELM_SHA256", "POLICY_NODE_IMAGES", "CALICO_CNI_DIGEST", "CALICO_KUBE_CONTROLLERS_DIGEST", "CALICO_NODE_DIGEST",
@@ -142,19 +142,12 @@ var pinKeys = []string{
 // the 40-hex NIC commit. go.mod and go.sum are excluded because module
 // versions are a different namespace that can collide with these. Values
 // holding several versions (POLICY_K8S_VERSIONS) are checked word by word.
-// SANDBOX_ACTION_REF (v3.0.0) is left out: it is too generic to scan for, and
-// its only legitimate copies, the workflow uses: refs, are cross-checked below.
+// DEPLOY_ACTION_REF is left out because its only legitimate copies, the
+// workflow uses: refs, are cross-checked below.
 // GO_VERSION is part of GO_BUILDER_IMAGE, which is checked.
-var copyCheckedKeys = []string{
-	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
-	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
-	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
-	"PAUSE_IMAGE", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE", "SOCAT_IMAGE",
-	"HELM_SHA256", "POLICY_NODE_IMAGES", "CALICO_CNI_DIGEST", "CALICO_KUBE_CONTROLLERS_DIGEST", "CALICO_NODE_DIGEST",
-	"CERT_MANAGER_CHART_SHA256", "CERT_MANAGER_ACMESOLVER_DIGEST", "CERT_MANAGER_CAINJECTOR_DIGEST",
-	"CERT_MANAGER_CONTROLLER_DIGEST", "CERT_MANAGER_STARTUPAPICHECK_DIGEST", "CERT_MANAGER_WEBHOOK_DIGEST",
-	"TRUST_MANAGER_CHART_SHA256", "TRUST_MANAGER_DIGEST", "TRUST_MANAGER_PACKAGE_DIGEST",
-}
+var copyCheckedKeys = slices.DeleteFunc(slices.Clone(pinKeys), func(k string) bool {
+	return k == "DEPLOY_ACTION_REF" || k == "GO_VERSION"
+})
 
 // crossChecked are the sources that cannot read ci/pins.env and so hold their
 // own copy, which TestPinsMatchSources compares with the pin.
@@ -167,9 +160,8 @@ var (
 	dockerfileArg = regexp.MustCompile(`(?m)^ARG GO_BUILDER_IMAGE=(\S*)\s*$`)
 	dockerfileRun = regexp.MustCompile(`(?m)^FROM (gcr\.io/\S*)\s*$`)
 	commit        = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	summaryCall   = regexp.MustCompile(`(?m)/cmd/summary .*$`)
 	pinnedVersion = regexp.MustCompile(`^\$\{\{ env\.([A-Z0-9_]+) \}\}$`)
-	sandboxRef    = regexp.MustCompile(`nebari-dev/action-nebari-sandbox(?:/[^@\s]*)?@([^\s"'#]+)`)
+	deployRef     = regexp.MustCompile(`nebari-dev/deploy-nebari-action(?:/[^@\s]*)?@([^\s"'#]+)`)
 )
 
 func TestPinsMatchSources(t *testing.T) {
@@ -211,11 +203,11 @@ func TestPinsMatchSources(t *testing.T) {
 			wantAtLeast: 1,
 		},
 		{
-			// None until the Tier 3 workflow lands.
-			name:        "workflow action-nebari-sandbox refs",
-			key:         "SANDBOX_ACTION_REF",
-			copies:      workflowSandboxRefs,
-			wantAtLeast: 0,
+			// The Tier 3 workflow (journeys.yml) holds them.
+			name:        "workflow deploy-nebari-action refs",
+			key:         "DEPLOY_ACTION_REF",
+			copies:      workflowDeployRefs,
+			wantAtLeast: 1,
 		},
 	}
 	for _, tt := range tests {
@@ -256,7 +248,7 @@ func dockerfileMatch(root string, re *regexp.Regexp) ([]string, error) {
 	return []string{string(m[0][1])}, nil
 }
 
-func workflowSandboxRefs(root string) ([]string, error) {
+func workflowDeployRefs(root string) ([]string, error) {
 	files, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.y*ml"))
 	if err != nil {
 		return nil, err
@@ -267,7 +259,7 @@ func workflowSandboxRefs(root string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range sandboxRef.FindAllSubmatch(b, -1) {
+		for _, m := range deployRef.FindAllSubmatch(b, -1) {
 			refs = append(refs, string(m[1]))
 		}
 	}
@@ -435,7 +427,7 @@ func repoPins(t *testing.T, root string) catalog.Pins {
 }
 
 // TestWorkflowsArePinned checks that nothing a workflow runs can change
-// without a change in this repo, and that no job can pass without its tests.
+// without a change in this repo.
 func TestWorkflowsArePinned(t *testing.T) {
 	root := repoRoot(t)
 	pins := repoPins(t, root)
@@ -463,21 +455,11 @@ func TestWorkflowsArePinned(t *testing.T) {
 			}
 		}
 	})
-	t.Run("every tier 1 and 2 summary requires its checks to pass", func(t *testing.T) {
-		calls := summaryCall.FindAll(workflowFiles(t, root)[".github/workflows/ci.yml"], -1)
-		if len(calls) != 3 { // tier1, tier2-e2e, tier2-policy
-			t.Errorf("ci.yml runs cmd/summary %d times, want 3", len(calls))
-		}
-		for _, c := range calls {
-			if !bytes.Contains(c, []byte(" --require-pass")) {
-				t.Errorf("ci.yml: %s lacks --require-pass", c)
-			}
-		}
-	})
 }
 
 // unpinnedSteps returns what a workflow runs that is not pinned: an action
-// without a commit, a tool version that is not a pin, or a cache left on.
+// without a commit, a tool version that is not a pin, or a cache left on. It
+// also returns a checkout that leaves the job token on disk.
 func unpinnedSteps(b []byte, pins catalog.Pins) []string {
 	type step struct {
 		Uses string         `json:"uses"`
@@ -518,6 +500,10 @@ func unpinnedSteps(b []byte, pins catalog.Pins) []string {
 			}
 			cached := strings.HasPrefix(action, "actions/cache")
 			switch action {
+			case "actions/checkout":
+				if fmt.Sprint(s.With["persist-credentials"]) != "false" {
+					bad = append(bad, fmt.Sprintf("job %s: checkout leaves the job token on disk", name))
+				}
 			case "actions/setup-go":
 				cached = fmt.Sprint(s.With["cache"]) != "false"
 				if s.With["go-version"] == nil {
@@ -542,13 +528,16 @@ func TestUnpinnedSteps(t *testing.T) {
 	setup := func(with string) string { return "- uses: actions/setup-go" + sha + "\n  with: {" + with + "}" }
 	tests := []struct {
 		name, steps string
+		job         string // a line of the job itself
 		want        string // in the only finding; empty means none
 	}{
 		{name: "pinned", steps: setup("cache: false, go-version: '${{ env.GO_VERSION }}'")},
+		{name: "checkout keeps the token", steps: "- uses: actions/checkout" + sha, want: "job token"},
+		{name: "checkout", steps: "- uses: actions/checkout" + sha + "\n  with: {persist-credentials: false}"},
 		{name: "a script", steps: "- run: go test ./..."},
-		{name: "tag", steps: "- uses: actions/checkout@v4", want: "not pinned"},
-		{name: "tag in flow style", steps: "- { uses: actions/checkout@v4 }", want: "not pinned"},
-		{name: "tag with a quoted key", steps: `- "uses": actions/checkout@v4`, want: "not pinned"},
+		{name: "tag", steps: "- uses: actions/setup-node@v4", want: "not pinned"},
+		{name: "tag in flow style", steps: "- { uses: actions/setup-node@v4 }", want: "not pinned"},
+		{name: "tag with a quoted key", steps: `- "uses": actions/setup-node@v4`, want: "not pinned"},
 		{name: "no ref", steps: "- uses: ./local", want: "not pinned"},
 		{name: "cache on by default", steps: setup("go-version: '${{ env.GO_VERSION }}'"), want: "restores a cache"},
 		{name: "cache on, name in another case",
@@ -560,7 +549,7 @@ func TestUnpinnedSteps(t *testing.T) {
 		{name: "lint without a version",
 			steps: "- uses: golangci/golangci-lint-action" + sha + "\n  with: {skip-cache: true}",
 			want:  "without version"},
-		{name: "job container", steps: "- run: x\n\bcontainer: golang:1.26", want: "container and services"},
+		{name: "job container", steps: "- run: x", job: "container: golang:1.26", want: "container and services"},
 		{name: "cache action", steps: "- uses: actions/cache/restore" + sha, want: "restores a cache"},
 		{name: "literal Go version", steps: setup("cache: false, go-version: 1.26"), want: "go-version: 1.26"},
 		{name: "no Go version", steps: setup("cache: false"), want: "without go-version"},
@@ -569,8 +558,8 @@ func TestUnpinnedSteps(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wf := "jobs:\n  x:\n    steps:\n      " + strings.ReplaceAll(tt.steps, "\n", "\n      ") + "\n"
-			wf = strings.ReplaceAll(wf, "      \b", "    ") // \b starts a line of the job itself
+			wf := "jobs:\n  x:\n    " + tt.job + "\n    steps:\n      " +
+				strings.ReplaceAll(tt.steps, "\n", "\n      ") + "\n"
 			got := unpinnedSteps([]byte(wf), catalog.Pins{"GO_VERSION": "9.9.9"})
 			if tt.want == "" && len(got) == 0 {
 				return

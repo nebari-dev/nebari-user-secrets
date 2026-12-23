@@ -92,6 +92,7 @@ check_images_pinned() {
   images=$(sort -u <<<"$images" | grep -vE "@sha256:|^($node):[^/]*\$" | grep -vxF "$IMG" || true)
   if [[ -n "$images" ]]; then
     echo "images without a digest in ci/pins.env: $images" >&2
+    echo "(on a cluster made by an older checkout, run make e2e-down first)" >&2
     return 1
   fi
 }

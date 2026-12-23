@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 )
 
-// Results are test outcomes by top-level test name (or run.sh:<section>):
-// pass, fail or skip.
+// Results are test outcomes by top-level test name (or run.sh:<section>, or
+// "package <path>" for a package that failed): pass, fail or skip.
 type Results map[string]string
 
 // Test outcomes, and the summary's word for a test that did not report.
@@ -42,16 +43,20 @@ func (r Results) add(name, res string) {
 
 // testEvent is the part of a go test -json event (cmd/test2json) read here.
 type testEvent struct {
-	Action string `json:"Action"`
-	Test   string `json:"Test"`
+	Action  string `json:"Action"`
+	Package string `json:"Package"`
+	Test    string `json:"Test"`
 }
 
 // ParseTestJSON reads go test -json output and returns the outcome of every
-// top-level test. A skipped subtest makes its test a skip, which go test itself
-// reports as a pass; other subtest and package-level events are ignored. Lines
-// that are not JSON objects (for example go: downloading ...) are skipped.
+// top-level test, and a failure for every package that failed (it did not
+// build, or TestMain failed) or never finished. A skipped subtest makes its
+// test a skip, which go test itself reports as a pass; other subtest events are
+// ignored. Lines that are not JSON objects (for example go: downloading ...)
+// are skipped.
 func ParseTestJSON(r io.Reader) (Results, error) {
 	res := Results{}
+	running := map[string]bool{} // packages that started and did not finish
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for n := 1; sc.Scan(); n++ {
@@ -62,6 +67,18 @@ func ParseTestJSON(r io.Reader) (Results, error) {
 		var ev testEvent
 		if err := json.Unmarshal(line, &ev); err != nil {
 			return nil, fmt.Errorf("go test -json line %d: %w", n, err)
+		}
+		if ev.Test == "" {
+			switch ev.Action {
+			case "start":
+				running[ev.Package] = true
+			case ResultPass, ResultSkip:
+				delete(running, ev.Package)
+			case ResultFail:
+				delete(running, ev.Package)
+				res.add("package "+ev.Package, ResultFail)
+			}
+			continue
 		}
 		name, _, sub := strings.Cut(ev.Test, "/")
 		if name == "" || sub && ev.Action != ResultSkip {
@@ -74,6 +91,9 @@ func ParseTestJSON(r io.Reader) (Results, error) {
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read go test -json: %w", err)
+	}
+	for pkg := range running {
+		res.add("package "+pkg, ResultFail)
 	}
 	return res, nil
 }
@@ -108,11 +128,9 @@ func ParsePolicyTranscript(r io.Reader) (Results, error) {
 	return res, nil
 }
 
-// NICInfo is the NIC release a Tier 3 run installed, and whether it contains
-// NIC_REQUIRED_COMMIT (so whether the run blocks).
+// NICInfo is the NIC release a Tier 3 run installed.
 type NICInfo struct {
 	Tag, Commit string
-	Blocking    bool
 }
 
 // SummaryInput is everything a job summary shows besides the catalog and
@@ -143,15 +161,26 @@ func (in SummaryInput) inScope(names []string) []string {
 }
 
 // Unproven returns an error for every covered check of the tier with a test in
-// scope that did not pass: one that failed, was skipped or never ran.
+// scope that did not pass (one that failed, was skipped or never ran), and for
+// everything else that failed: most tests belong to no check.
 func Unproven(c *Catalog, in SummaryInput) []error {
 	var errs []error
+	reported := map[string]bool{}
 	for _, ch := range c.checks() {
 		if ch.Tier != in.Tier || ch.Status != StatusCovered {
 			continue
 		}
-		if result, list := checkResult(in.inScope(ch.Tests), in.Results); result != ResultPass {
+		names := in.inScope(ch.Tests)
+		if result, list := checkResult(names, in.Results); result != ResultPass {
+			for _, n := range names {
+				reported[n] = true
+			}
 			errs = append(errs, fmt.Errorf("check %s is marked covered but its result is %q: %s", ch.ID, result, list))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(in.Results)) {
+		if in.Results[name] == ResultFail && !reported[name] {
+			errs = append(errs, fmt.Errorf("%s failed", name))
 		}
 	}
 	return errs
@@ -186,11 +215,7 @@ func RenderSummary(c *Catalog, pins Pins, in SummaryInput, w io.Writer) error {
 		p("**Merge queue:** head %s, base %s\n\n", code(in.QueueHead), code(in.QueueBase))
 	}
 	if in.NIC != nil {
-		gate := "NON-BLOCKING"
-		if in.NIC.Blocking {
-			gate = "BLOCKING"
-		}
-		p("**NIC release:** %s at %s: **%s**\n\n", code(in.NIC.Tag), code(in.NIC.Commit), gate)
+		p("**NIC release:** %s at %s\n\n", code(in.NIC.Tag), code(in.NIC.Commit))
 	}
 
 	p("### Pins (ci/pins.env)\n\n| Pin | Value |\n|---|---|\n")

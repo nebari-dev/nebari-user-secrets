@@ -28,7 +28,7 @@ func TestRenderSummary(t *testing.T) {
 				"`abc123`",
 				"| J1.1 | covered | pass | `TestUnit`: pass | - | - |",
 			}, pinRows...),
-			notWant:   []string{"Merge queue", "J1.2", "J2.1", "J3.1", "P3.1", "NIC release", "BLOCKING"},
+			notWant:   []string{"Merge queue", "J1.2", "J2.1", "J3.1", "P3.1", "NIC release"},
 			wantFirst: "## Tier 1",
 		},
 		{
@@ -64,28 +64,27 @@ func TestRenderSummary(t *testing.T) {
 			want: []string{"| J1.2 | covered | skip |"},
 		},
 		{
-			name: "tier 3 non-blocking with timing, resources and the skip note",
+			name: "tier 3 with timing, resources and a note",
 			in: catalog.SummaryInput{Tier: 3, Commit: "abc123", QueueHead: "head456", QueueBase: "base789",
 				Results: catalog.Results{"TestJourney": "pass"},
 				NIC:     &catalog.NICInfo{Tag: "v0.18.0", Commit: "1234abcd"},
 				Timing:  "| step | s |\n|---|---|\n| kind | 41 |", Resources: "peak memory 9.1 GiB, disk 11 GiB",
-				Note: "> merge_group: NIC v0.18.0 lacks the required commit; steps skipped."},
+				Note: "> a note"},
 			want: append([]string{
-				"`v0.18.0`", "`1234abcd`", "NON-BLOCKING",
+				"`v0.18.0`", "`1234abcd`",
 				"| step | s |\n|---|---|\n| kind | 41 |", "peak memory 9.1 GiB, disk 11 GiB",
 				"| J3.1 | covered | pass | `TestJourney`: pass | - | - |",
 				"| P3.1 | covered | pass | `TestJourney`: pass | - | - |",
 				"| J2.1 | planned | - | `TestLater` | needs a cluster | Slice 8 |",
 			}, pinRows...),
 			notWant:   []string{"J3.2", "J1.1"},
-			wantFirst: "> merge_group: NIC v0.18.0 lacks the required commit; steps skipped.",
+			wantFirst: "> a note",
 		},
 		{
-			name: "tier 3 blocking",
+			name: "tier 3 without results",
 			in: catalog.SummaryInput{Tier: 3, Commit: "abc123",
-				NIC: &catalog.NICInfo{Tag: "v0.19.0", Commit: "5678ef", Blocking: true}},
-			want:    []string{"`v0.19.0`", "`5678ef`", "BLOCKING", "| J3.1 | covered | not run |"},
-			notWant: []string{"NON-BLOCKING"},
+				NIC: &catalog.NICInfo{Tag: "v0.19.0", Commit: "5678ef"}},
+			want: []string{"`v0.19.0`", "`5678ef`", "| J3.1 | covered | not run |"},
 		},
 		{name: "tier out of range", in: catalog.SummaryInput{Tier: 4, Commit: "abc123"}, wantErr: true},
 	}
@@ -163,6 +162,8 @@ func TestUnproven(t *testing.T) {
 	}{
 		{name: "passed", in: catalog.SummaryInput{Tier: 2, Results: both}},
 		{name: "failed", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{"TestUnit": "fail"}}, want: "J1.1"},
+		{name: "a test of no check failed", in: catalog.SummaryInput{Tier: 1,
+			Results: catalog.Results{"TestUnit": "pass", "TestOther": "fail"}}, want: "TestOther"},
 		{name: "skipped", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{"TestUnit": "skip"}}, want: "J1.1"},
 		{name: "never ran", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{}}, want: "J1.1"},
 		{name: "a Go job does not answer for the policy section",
@@ -193,7 +194,7 @@ func TestParseTestJSON(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "pass, fail, skip; passed and failed subtests and package events ignored",
+			name: "pass, fail, skip and a failed package; passed and failed subtests ignored",
 			in: `{"Action":"run","Package":"p","Test":"TestA"}
 {"Action":"output","Package":"p","Test":"TestA","Output":"=== RUN TestA\n"}
 {"Action":"pass","Package":"p","Test":"TestA/sub","Elapsed":0}
@@ -203,7 +204,7 @@ func TestParseTestJSON(t *testing.T) {
 {"Action":"skip","Package":"p","Test":"TestC","Elapsed":0}
 {"Action":"fail","Package":"p","Elapsed":0}
 `,
-			want: catalog.Results{"TestA": "pass", "TestB": "fail", "TestC": "skip"},
+			want: catalog.Results{"TestA": "pass", "TestB": "fail", "TestC": "skip", "package p": "fail"},
 		},
 		{
 			name: "a skipped subtest makes its test a skip",
@@ -222,6 +223,19 @@ func TestParseTestJSON(t *testing.T) {
 {"Action":"pass","Package":"q","Test":"TestB"}
 `,
 			want: catalog.Results{"TestA": "fail", "TestB": "skip"},
+		},
+		{
+			name: "a package that does not build, one that never finished, and two that did",
+			in: `{"Action":"start","Package":"broken"}
+{"Action":"fail","Package":"broken","Elapsed":0,"FailedBuild":"broken [broken.test]"}
+{"Action":"start","Package":"killed"}
+{"Action":"pass","Package":"killed","Test":"TestA"}
+{"Action":"start","Package":"ok"}
+{"Action":"pass","Package":"ok"}
+{"Action":"start","Package":"no tests"}
+{"Action":"skip","Package":"no tests"}
+`,
+			want: catalog.Results{"TestA": "pass", "package broken": "fail", "package killed": "fail"},
 		},
 		{name: "non-JSON lines are skipped", in: "go: downloading x\n{\"Action\":\"pass\",\"Test\":\"TestA\"}\n",
 			want: catalog.Results{"TestA": "pass"}},
