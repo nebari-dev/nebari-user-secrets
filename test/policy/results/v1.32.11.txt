@@ -1,7 +1,7 @@
 ### v1.32.11
 Creating cluster "us-vap-spike" ...
- • Ensuring node image (kindest/node:v1.32.11) 🖼  ...
- ✓ Ensuring node image (kindest/node:v1.32.11) 🖼
+ • Ensuring node image (kindest/node:v1.32.11) 🖼️  ...
+ ✓ Ensuring node image (kindest/node:v1.32.11) 🖼️
  • Preparing nodes 📦   ...
  ✓ Preparing nodes 📦 
  • Writing configuration 📜  ...
@@ -20,7 +20,7 @@ You can now use your cluster with:
 
 kubectl cluster-info --context kind-us-vap-spike
 
-Have a question, bug, or feature request? Let us know! https://kind.sigs.k8s.io/#community 🙂
+Not sure what to do next? 😅  Check out https://kind.sigs.k8s.io/docs/user/quick-start/
 Server Version: v1.32.11
 == setup
 == waiting for policies to take effect
@@ -44,6 +44,7 @@ PASS  image patch on unlabelled pod (admin, control)
 PASS  ephemeral container on labelled pod (admin)
 == pods/binding
 PASS  binding carrying user-secrets annotations
+PASS  legacy bindings endpoint carrying user-secrets annotations
 PASS  plain binding
 == token minting
 PASS  mallory mints a user-secrets token
@@ -53,7 +54,7 @@ PASS  admin mints a token for another audience
 PASS  pod with user-secrets projected token becomes Ready
 == TokenReview extras for a pod-bound token (open question 5)
       authenticated: True | user: system:serviceaccount:hub-ns:notebook-wl
-      extra: {"authentication.kubernetes.io/credential-id": ["JTI=e16eae03-0b6e-458f-9ba9-7d9f0667d6cd"], "authentication.kubernetes.io/node-name": ["us-vap-spike-control-plane"], "authentication.kubernetes.io/node-uid": ["cc5f8ab2-cea8-48db-a569-ef9928191bec"], "authentication.kubernetes.io/pod-name": ["nb-a"], "authentication.kubernetes.io/pod-uid": ["4f7d8893-ef8e-4fbe-bb9c-8ed7daafc441"]}
+      extra: {"authentication.kubernetes.io/credential-id": ["JTI=e41a60c5-9a55-47d5-a4ef-5c85dbc16605"], "authentication.kubernetes.io/node-name": ["us-vap-spike-control-plane"], "authentication.kubernetes.io/node-uid": ["bc2ba455-a069-40b9-baca-109c1319c095"], "authentication.kubernetes.io/pod-name": ["nb-a"], "authentication.kubernetes.io/pod-uid": ["e6596d26-4e01-4c12-9e6b-43e59859ae6b"]}
 PASS  TokenReview extra carries pod-name and pod-uid
 == service account: dry-run only, and the probe
 PASS  service SA creates a real pod
@@ -65,6 +66,8 @@ PASS  probe: canary (plain compliant dry-run pod by the service SA) is admitted
 PASS  remove label via pods/status (admin)
 PASS  add label via pods/status to a plain pod (admin)
 PASS  binding carrying the user-secrets label
+PASS  legacy bindings endpoint carrying the user-secrets label
+PASS  plain binding through the legacy endpoint
 == missing ConfigMap (P1)
 PASS  labelled pod by a real creator is denied while params are missing
 PASS  labelled pod by mallory is denied while params are missing
@@ -78,10 +81,10 @@ PASS  guard rules still active: user-secrets token by mallory
 PASS  hub creates labelled pod again after restore
 == Warn-only binding stops enforcement (guard must treat as bad), and the change is detectable
 PASS  with [Warn], mallory's labelled pod is admitted (real create)
-      binding before: rv/gen/uid 516 1 6df641b8-1941-4908-9308-af09a5be7873; after Warn and back to Deny: 608 3 6df641b8-1941-4908-9308-af09a5be7873
-      pod admitted under Warn created 2026-11-10T16:47:44Z; newest managedFields time on the binding 2026-11-10T16:47:33Z (not used: it does not advance on a value change)
+      binding before: rv/gen/uid 477 1 b753a445-a197-4303-b2ce-dc742e7ec55b; after Warn and back to Deny: 575 3 b753a445-a197-4303-b2ce-dc742e7ec55b
+      pod admitted under Warn created 2026-12-23T10:39:57Z; newest managedFields time on the binding 2026-12-23T10:39:44Z (not used: it does not advance on a value change)
 PASS  Warn-and-restore is detectable: resourceVersion changed and generation advanced by 2, uid unchanged
-      after delete and re-create: 615 1 1a92dd9c-d88e-4388-9e2e-c8989a68bb80
+      after delete and re-create: 580 1 b3d7c62b-23d9-4c0d-87c1-1312ab8251b3
 PASS  delete-and-recreate is detectable: uid changed
 
-RESULT: 42 passed, 0 failed
+RESULT: 45 passed, 0 failed

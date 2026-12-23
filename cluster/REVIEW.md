@@ -6,7 +6,7 @@ This directory holds everything nebari-user-secrets needs at cluster scope. Unde
 
 | Object | Evaluated on | Designed to deny only |
 |---|---|---|
-| `ValidatingAdmissionPolicy` and binding `user-secrets-pod-guard` (policy A, no parameters) | Every pod create and update, every pod subresource write and every ServiceAccount token request in the cluster, with `failurePolicy: Fail` | Pods carrying or gaining the `nebari.dev/user-secrets` label or `nebari.dev/user-secrets-*` annotations in a way the rules forbid; Bindings carrying that metadata; `user-secrets` audience tokens requested by anything but a kubelet; real (non-dry-run) pod creates by the service's ServiceAccount |
+| `ValidatingAdmissionPolicy` and binding `user-secrets-pod-guard` (policy A, no parameters) | Every pod create and update, every pod subresource write, every Binding and every ServiceAccount token request in the cluster, with `failurePolicy: Fail` | Pods carrying or gaining the `nebari.dev/user-secrets` label or `nebari.dev/user-secrets-*` annotations in a way the rules forbid; Bindings carrying that metadata; `user-secrets` audience tokens requested by anything but a kubelet; real (non-dry-run) pod creates by the service's ServiceAccount |
 | `ValidatingAdmissionPolicy` and binding `user-secrets-creators` (policy B, parameters from the `user-secrets-creators` ConfigMap) | Creation of pods labelled `nebari.dev/user-secrets: "true"` | Labelled pods from a requester not registered for that namespace and app; every labelled pod while the ConfigMap is missing |
 
 The service also needs a `ClusterRoleBinding` to `system:auth-delegator` (TokenReview) and a read-only `ClusterRole` and binding on the two policies and two bindings. They belong in this directory too and will be added with the service, since they name its ServiceAccount.
@@ -26,7 +26,25 @@ Unrelated pods, scheduler bindings, kubelet status updates and kubelet token min
 - Kubernetes 1.30 or later.
 - The NodeRestriction admission plugin, which keeps each kubelet to its own node's pods; the token rule relies on it.
 - NIC's cluster CA and trust bundle: the `ClusterIssuer` `nebari-ca-issuer` and the `nebari-trust-bundle` ConfigMap in every namespace ([nebari-dev/nebari-infrastructure-core#787](https://github.com/nebari-dev/nebari-infrastructure-core/pull/787)). The service's certificate comes from that issuer, so principals that can create cert-manager `Certificate` or `CertificateRequest` objects, and can also redirect traffic for the service's in-cluster name, could intercept resolve calls. Grant `Certificate` creation only to principals you would trust to serve any in-cluster Service name, as #787's internal-certificates guide advises.
-- Only admins may impersonate, or create tokens for, the creator ServiceAccounts (the JupyterHub hub and the dask-gateway controller). Check with `kubectl auth can-i impersonate serviceaccounts --as=<user> -n <namespace>` and `kubectl auth can-i create serviceaccounts/token --as=<user> -n <namespace>` for each non-admin principal with access to those namespaces.
+- Only admins, and the creators themselves, may obtain the credentials of a creator ServiceAccount (the JupyterHub hub and the dask-gateway controller). Whoever holds them can create a pod naming any user. The policies cannot tell such a request from the creator's own, so RBAC in the creator's namespace has to prevent it. Every one of these grants is enough:
+  - `impersonate` on ServiceAccounts, or `create` on `serviceaccounts/token`;
+  - creating pods, or any object whose controller creates pods (Deployments, StatefulSets, DaemonSets, ReplicaSets, ReplicationControllers, Jobs, CronJobs, or a custom resource such as `DaskCluster`): the pod can set `serviceAccountName` to the creator and read its token;
+  - `create` or `get` on `pods/exec` or `pods/attach`, or `pods/ephemeralcontainers`, on the creator's own pod;
+  - reading Secrets, where a ServiceAccount token Secret exists for the creator, or creating them, which makes one.
+
+  The built-in `edit` role grants nearly all of these, so nobody but admins should hold it in a creator's namespace. Check each non-admin principal with access to that namespace:
+
+  ```bash
+  for check in "impersonate serviceaccounts" "create serviceaccounts/token" \
+      "create pods" "create deployments.apps" "create statefulsets.apps" "create daemonsets.apps" \
+      "create replicasets.apps" "create replicationcontrollers" "create jobs.batch" "create cronjobs.batch" \
+      "create pods/exec" "get pods/exec" "create pods/attach" "get pods/attach" \
+      "update pods/ephemeralcontainers" "patch pods/ephemeralcontainers" \
+      "get secrets" "list secrets" "create secrets"; do
+    echo "$check: $(kubectl auth can-i $check --as=<user> -n <creator namespace>)"
+  done
+  ```
+- Only admins may hold `pods/exec` or `pods/attach` in a namespace whose pods receive secrets. Either one lets its holder read the delivered files in any user's pod there, and the policies do not cover them. The built-in `edit` role grants both, so check each non-admin principal with access to those namespaces with `kubectl auth can-i create pods/exec`, `get pods/exec`, `create pods/attach` and `get pods/attach` (`--as=<user> -n <consumer namespace>`).
 
 ## Namespace
 

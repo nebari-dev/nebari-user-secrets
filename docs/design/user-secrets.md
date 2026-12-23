@@ -166,11 +166,11 @@ Each Dask pod proves itself when it starts, so workers added hours later get the
 
 ## Pod identity and the admission guard
 
-Kubernetes lets anyone who can create pods in a namespace use any ServiceAccount or Secret in it. Any in-namespace identity is therefore only as strong as the control over who can create or change pods that carry it. That control is two ValidatingAdmissionPolicies.
+Kubernetes lets anyone who can create pods in a namespace use any ServiceAccount or Secret in it. Any in-namespace identity is therefore only as strong as the control over who can create or change pods that carry it. That control is two ValidatingAdmissionPolicies, plus one RBAC precondition the policies cannot enforce: nobody but admins may create pods, or otherwise reach a creator ServiceAccount's credentials, in the namespace a creator runs in (listed in `cluster/REVIEW.md`).
 
 | Policy | Matches | Rules |
 |---|---|---|
-| **A, `user-secrets-pod-guard`** (no parameters, always on) | Pod create and update including subresources; ServiceAccount token requests | An annotated pod must carry the label, and a labelled pod both annotations. The label and annotations are immutable, including through `pods/status`. A labelled pod's spec is immutable. No ephemeral containers on labelled pods. No user-secrets metadata on Bindings. Only kubelets mint `user-secrets` tokens. The service's own account may create pods only as dry-run probes. |
+| **A, `user-secrets-pod-guard`** (no parameters, always on) | Pod create and update including subresources; Bindings; ServiceAccount token requests | An annotated pod must carry the label, and a labelled pod both annotations. The label and annotations are immutable, including through `pods/status`. A labelled pod's spec is immutable, except CPU and memory through `pods/resize`. No ephemeral containers on labelled pods. No user-secrets metadata on Bindings, through `pods/binding` or the legacy `bindings` endpoint. Only kubelets mint `user-secrets` tokens. The service's own account may create pods only as dry-run probes. |
 | **B, `user-secrets-creators`** (parameters, labelled pods only) | Creation of labelled pods | The requester is a registered creator, the namespace is one of its namespaces, and the app is one of its apps. Parameters come from the `user-secrets-creators` ConfigMap. |
 
 ```mermaid
@@ -232,7 +232,7 @@ The cluster-scoped objects ship apart from the Helm chart, in `cluster/` with a 
 
 | Object | Evaluated on | Designed to deny only |
 |---|---|---|
-| Policy A + binding | Every pod create and update, every pod subresource write, every ServiceAccount token request (`failurePolicy: Fail`) | Requests carrying or gaining user-secrets metadata; `user-secrets` tokens requested by anything but a kubelet; real pod creates by the service's account |
+| Policy A + binding | Every pod create and update, every pod subresource write, every Binding, every ServiceAccount token request (`failurePolicy: Fail`) | Requests carrying or gaining user-secrets metadata; `user-secrets` tokens requested by anything but a kubelet; real pod creates by the service's account |
 | Policy B + binding | Labelled pod creates | Labelled pods from unregistered creators, namespaces or apps; all labelled pods while the ConfigMap is missing |
 | `MutatingWebhookConfiguration` `user-secrets-injector` (two entries) | Labelled pod creates only | Denies nothing itself. Labelled pods marked `strict` are refused while the service is unreachable (`failurePolicy: Fail`); other labelled pods start without secrets (`Ignore`) |
 | `ClusterRoleBinding` to `system:auth-delegator` | n/a | Lets the service create TokenReviews |
@@ -323,7 +323,7 @@ Any pack that wants a user's secrets in its workloads:
 1. Opts in (`userSecrets.enabled: false` by default; when off, its rendered chart and pods are unchanged, checked against golden files).
 2. Registers its app, workload ServiceAccount and creator in nebari-user-secrets's values; the service and the cluster bundle do not change.
 3. Runs workload pods as the registered ServiceAccount (an existing one is kept, not replaced).
-4. Sets, at the last point before pod creation, the label `nebari.dev/user-secrets: "true"` and the annotations `nebari.dev/user-secrets-sub` and `nebari.dev/user-secrets-app`, taking the user's `sub` only from a source it authenticated itself. Optionally it sets `nebari.dev/user-secrets-export-env`, `nebari.dev/user-secrets-containers` and the `nebari.dev/user-secrets-failure` label.
+4. Sets, at the last point before pod creation, the label `nebari.dev/user-secrets: "true"` and the annotations `nebari.dev/user-secrets-sub` and `nebari.dev/user-secrets-app`, taking the user's `sub` only from a source it authenticated itself. Optionally it sets `nebari.dev/user-secrets-export-env` (each workload container must then set `command` or `args`, because the image's default `CMD` is not used), `nebari.dev/user-secrets-containers` and the `nebari.dev/user-secrets-failure` label.
 5. Leaves the delivery pieces to the injector, and keeps the workload container first or names it.
 6. Never lets user input choose the ServiceAccount, labels or annotations.
 7. Allows egress to the service.

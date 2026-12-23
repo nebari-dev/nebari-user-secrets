@@ -14,7 +14,9 @@ spec:
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE"]
-        resources: ["serviceaccounts/token"]
+        # "bindings" is the legacy endpoint: like pods/binding, it copies the
+        # Binding's metadata onto the pod without a pod UPDATE.
+        resources: ["serviceaccounts/token", "bindings"]
   variables:
     # The service namespace is substituted by kustomize (replacements, delimiter ':', index 2).
     - name: serviceAccount
@@ -71,7 +73,7 @@ spec:
     - expression: "!(variables.isUpdate && variables.sub == 'ephemeralcontainers' && variables.oldLab != '')"
       message: "user-secrets: ephemeral containers are not allowed on labelled pods"
     - expression: >-
-        !(request.resource.resource == 'pods' && variables.sub == 'binding') ||
+        !(request.resource.resource == 'bindings' || (request.resource.resource == 'pods' && variables.sub == 'binding')) ||
         ((!has(object.metadata.annotations) || !object.metadata.annotations.exists(k, k.startsWith('nebari.dev/user-secrets'))) &&
          (!has(object.metadata.labels) || !object.metadata.labels.exists(k, k.startsWith('nebari.dev/user-secrets'))))
       message: "user-secrets: bindings may not carry user-secrets metadata"

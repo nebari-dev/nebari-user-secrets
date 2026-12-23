@@ -122,6 +122,8 @@ pod nb-unsched yes sub-A notebook notebook-wl "  schedulerName: no-such-schedule
 NODE=$($K get nodes -o jsonpath='{.items[0].metadata.name}')
 expect deny "binding carrying user-secrets annotations" "bindings may not carry" -- \
   bash -c "echo '{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"nb-unsched\",\"annotations\":{\"nebari.dev/user-secrets-sub\":\"sub-B\"}},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"$NODE\"}}' | $K create --raw /api/v1/namespaces/hub-ns/pods/nb-unsched/binding -f -"
+expect deny "legacy bindings endpoint carrying user-secrets annotations" "bindings may not carry" -- \
+  bash -c "echo '{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"nb-unsched\",\"annotations\":{\"nebari.dev/user-secrets-sub\":\"sub-B\"}},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"$NODE\"}}' | $K create --raw /api/v1/namespaces/hub-ns/bindings -f -"
 expect allow "plain binding" "" -- \
   bash -c "echo '{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"nb-unsched\"},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"$NODE\"}}' | $K create --raw /api/v1/namespaces/hub-ns/pods/nb-unsched/binding -f -"
 
@@ -173,6 +175,10 @@ expect deny "add label via pods/status to a plain pod (admin)" "immutable" -- \
 pod plain-unsched no '' '' default "  schedulerName: no-such-scheduler" | $K -n hub-ns create -f - >/dev/null
 expect deny "binding carrying the user-secrets label" "bindings may not carry" -- \
   bash -c "echo '{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"plain-unsched\",\"labels\":{\"nebari.dev/user-secrets\":\"true\"}},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"$NODE\"}}' | $K create --raw /api/v1/namespaces/hub-ns/pods/plain-unsched/binding -f -"
+expect deny "legacy bindings endpoint carrying the user-secrets label" "bindings may not carry" -- \
+  bash -c "echo '{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"plain-unsched\",\"labels\":{\"nebari.dev/user-secrets\":\"true\"}},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"$NODE\"}}' | $K create --raw /api/v1/namespaces/hub-ns/bindings -f -"
+expect allow "plain binding through the legacy endpoint" "" -- \
+  bash -c "echo '{\"apiVersion\":\"v1\",\"kind\":\"Binding\",\"metadata\":{\"name\":\"plain-unsched\"},\"target\":{\"apiVersion\":\"v1\",\"kind\":\"Node\",\"name\":\"$NODE\"}}' | $K create --raw /api/v1/namespaces/hub-ns/bindings -f -"
 
 echo "== missing ConfigMap (P1)"
 $K -n $SVC delete configmap user-secrets-creators >/dev/null
@@ -235,3 +241,4 @@ expect allow "delete-and-recreate is detectable: uid changed" "" -- \
 rm -rf "$BUNDLE"
 echo
 echo "RESULT: $PASS passed, $FAIL failed"
+exit $(( FAIL > 0 ))
