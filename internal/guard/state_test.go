@@ -189,7 +189,7 @@ func TestConfigMapStateStoreAdvance(t *testing.T) {
 				c.react(cs)
 			}
 			s := NewConfigMapStateStore(cs, testNS)
-			got, err := s.Advance(context.Background(), c.fp, c.vs, c.observed)
+			got, err := s.Advance(context.Background(), c.fp, c.vs, c.observed, nil)
 			if c.wantErr {
 				if err == nil {
 					t.Fatalf("Advance = %+v, want error", got)
@@ -299,7 +299,7 @@ func TestConfigMapStateStoreMarkBad(t *testing.T) {
 				c.react(cs)
 			}
 			s := NewConfigMapStateStore(cs, testNS)
-			err := s.MarkBad(context.Background())
+			err := s.MarkBad(context.Background(), false)
 			if c.wantErr {
 				if err == nil {
 					t.Fatal("MarkBad succeeded, want error")
@@ -341,7 +341,7 @@ func TestConfigMapStateStoreMarkBad(t *testing.T) {
 				t.Errorf("writes %v, want a final %s", writes, c.wantWrite)
 			}
 			// Each marking is distinguishable from the last.
-			if err := s.MarkBad(context.Background()); err != nil {
+			if err := s.MarkBad(context.Background(), false); err != nil {
 				t.Fatal(err)
 			}
 			cm, err = cs.CoreV1().ConfigMaps(testNS).Get(context.Background(), guardStateName, metav1.GetOptions{})

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -35,6 +36,7 @@ const (
 	keyFingerprint       = "fingerprint"
 	keyVerifiedSince     = "verifiedSince"
 	keyBadMarker         = "badMarker"
+	keyFaultPrefix       = "fault."
 	clockGenerateName    = "user-secrets-guard-clock-"
 	maxAdvanceAttempts   = 5
 	verifiedSinceLayout  = time.RFC3339
@@ -49,10 +51,17 @@ const (
 // time, so a probe-only bad state (no fingerprint change) still moves
 // verifiedSince after a restart or on another replica, and a marking made after
 // a move's observation survives that move.
+//
+// Faults holds the other replicas' unresolved faults, by replica: a replica
+// whose own probe was judged wrongly by admission stores one and refreshes its
+// value on every evaluation until its probes pass. The watched objects do not
+// show such a failure, and another replica may talk to an API server that does
+// enforce the policies, so no replica may deliver while one is refreshed.
 type StoredState struct {
 	Fingerprint   string
 	VerifiedSince time.Time
 	BadMarker     string
+	Faults        map[string]string
 }
 
 // StateStore persists the fingerprint and verifiedSince shared by all
@@ -63,6 +72,8 @@ type StateStore interface {
 	// Stored returns the last stored state seen through the watch; ok is false
 	// when there is none.
 	Stored() (StoredState, bool)
+	// Load reads the stored state from the API server.
+	Load(ctx context.Context) (StoredState, bool, error)
 	// ServerNow returns a time set by the API server, comparable to a pod's
 	// creationTimestamp. It never falls back to the local clock.
 	ServerNow(ctx context.Context) (time.Time, error)
@@ -70,11 +81,14 @@ type StateStore interface {
 	// with resourceVersion concurrency and returns what was stored. It clears
 	// the bad-seen marker only if the stored marker (on every re-read) equals
 	// observedMarker, "" meaning absent; otherwise the marker is kept and
-	// returned in StoredState.BadMarker.
-	Advance(ctx context.Context, fingerprint string, verifiedSince time.Time, observedMarker string) (StoredState, error)
+	// returned in StoredState.BadMarker. It also clears this replica's fault,
+	// and those in expired that still have the value given there.
+	Advance(ctx context.Context, fingerprint string, verifiedSince time.Time, observedMarker string,
+		expired map[string]string) (StoredState, error)
 	// MarkBad stores a fresh bad-seen marker value, replacing any marker and
-	// keeping the other keys, with resourceVersion concurrency.
-	MarkBad(ctx context.Context) error
+	// keeping the other keys, with resourceVersion concurrency. With fault it
+	// also stores or refreshes this replica's fault; without, it removes it.
+	MarkBad(ctx context.Context, fault bool) error
 }
 
 // ConfigMapStateStore keeps the state in the user-secrets-guard-state
@@ -83,6 +97,8 @@ type StateStore interface {
 type ConfigMapStateStore struct {
 	c         kubernetes.Interface
 	namespace string
+	replica   string // random, so a restarted replica is a new one
+	changed   chan struct{}
 	inf       cache.SharedIndexInformer
 }
 
@@ -101,8 +117,24 @@ func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMap
 		},
 	}
 	inf := cache.NewSharedIndexInformer(cache.ToListWatcherWithWatchListSemantics(lw, c), &corev1.ConfigMap{}, 0, cache.Indexers{})
-	return &ConfigMapStateStore{c: c, namespace: namespace, inf: inf}
+	s := &ConfigMapStateStore{c: c, namespace: namespace, replica: rand.Text(), changed: make(chan struct{}, 1), inf: inf}
+	notify := func() {
+		select {
+		case s.changed <- struct{}{}:
+		default:
+		}
+	}
+	// AddEventHandler fails only on a stopped informer, which this is not yet.
+	_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { notify() },
+		UpdateFunc: func(_, _ any) { notify() },
+	})
+	return s
 }
+
+// Changed signals that the stored state was created or updated. Like
+// InformerWatcher.Changed, it coalesces.
+func (s *ConfigMapStateStore) Changed() <-chan struct{} { return s.changed }
 
 // Start runs the informer until ctx is done. It returns once it is started, not
 // once it is synced; use Synced.
@@ -121,13 +153,36 @@ func (s *ConfigMapStateStore) Stored() (StoredState, bool) {
 	if !ok {
 		return StoredState{}, false
 	}
-	return parseState(cm), true
+	return s.parseState(cm), true
 }
 
-func parseState(cm *corev1.ConfigMap) StoredState {
+// Load implements StateStore.
+func (s *ConfigMapStateStore) Load(ctx context.Context) (StoredState, bool, error) {
+	ctx, span := otel.Tracer("nebari-user-secrets").Start(ctx, "guard.Load")
+	defer span.End()
+	cm, err := s.c.CoreV1().ConfigMaps(s.namespace).Get(ctx, guardStateName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return StoredState{}, false, nil
+	}
+	if err != nil {
+		span.RecordError(err)
+		return StoredState{}, false, fmt.Errorf("read guard state: %w", err)
+	}
+	return s.parseState(cm), true, nil
+}
+
+func (s *ConfigMapStateStore) parseState(cm *corev1.ConfigMap) StoredState {
 	st := StoredState{Fingerprint: cm.Data[keyFingerprint], BadMarker: cm.Data[keyBadMarker]}
 	if t, err := time.Parse(verifiedSinceLayout, cm.Data[keyVerifiedSince]); err == nil {
 		st.VerifiedSince = t.UTC()
+	}
+	for k, v := range cm.Data {
+		if id, ok := strings.CutPrefix(k, keyFaultPrefix); ok && id != s.replica {
+			if st.Faults == nil {
+				st.Faults = map[string]string{}
+			}
+			st.Faults[id] = v
+		}
 	}
 	return st
 }
@@ -182,17 +237,21 @@ func (s *ConfigMapStateStore) ServerNow(ctx context.Context) (time.Time, error) 
 // verifiedSince. It creates the ConfigMap when absent and otherwise updates it
 // with the resourceVersion it read; on a conflict (or a create that lost a
 // race) it re-reads and re-applies the max rule.
-func (s *ConfigMapStateStore) Advance(ctx context.Context, fingerprint string, verifiedSince time.Time, observedMarker string) (StoredState, error) {
+func (s *ConfigMapStateStore) Advance(ctx context.Context, fingerprint string, verifiedSince time.Time,
+	observedMarker string, expired map[string]string,
+) (StoredState, error) {
 	ctx, span := otel.Tracer("nebari-user-secrets").Start(ctx, "guard.Advance")
 	defer span.End()
-	st, err := s.advance(ctx, fingerprint, verifiedSince.UTC().Truncate(time.Second), observedMarker)
+	st, err := s.advance(ctx, fingerprint, verifiedSince.UTC().Truncate(time.Second), observedMarker, expired)
 	if err != nil {
 		span.RecordError(err)
 	}
 	return st, err
 }
 
-func (s *ConfigMapStateStore) advance(ctx context.Context, fingerprint string, verifiedSince time.Time, observed string) (StoredState, error) {
+func (s *ConfigMapStateStore) advance(ctx context.Context, fingerprint string, verifiedSince time.Time,
+	observed string, expired map[string]string,
+) (StoredState, error) {
 	cms := s.c.CoreV1().ConfigMaps(s.namespace)
 	for range maxAdvanceAttempts {
 		cm, err := cms.Get(ctx, guardStateName, metav1.GetOptions{})
@@ -213,7 +272,7 @@ func (s *ConfigMapStateStore) advance(ctx context.Context, fingerprint string, v
 			return StoredState{}, fmt.Errorf("read guard state: %w", err)
 		}
 		want := StoredState{Fingerprint: fingerprint, VerifiedSince: verifiedSince}
-		prev := parseState(cm)
+		prev := s.parseState(cm)
 		if prev.VerifiedSince.After(want.VerifiedSince) {
 			want.VerifiedSince = prev.VerifiedSince
 		}
@@ -221,6 +280,17 @@ func (s *ConfigMapStateStore) advance(ctx context.Context, fingerprint string, v
 			want.BadMarker = prev.BadMarker // a marking this move did not observe
 		}
 		cm = cm.DeepCopy()
+		delete(cm.Data, keyFaultPrefix+s.replica)
+		for id, v := range prev.Faults {
+			if e, ok := expired[id]; ok && e == v {
+				delete(cm.Data, keyFaultPrefix+id)
+				continue
+			}
+			if want.Faults == nil {
+				want.Faults = map[string]string{}
+			}
+			want.Faults[id] = v
+		}
 		setState(cm, want) // keeps cm.ResourceVersion: the update is conditional on it
 		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 		if apierrors.IsConflict(err) {
@@ -252,18 +322,19 @@ func setState(cm *corev1.ConfigMap, st StoredState) {
 // (no fingerprint and no verifiedSince, both of which also make the next
 // verified a move) and otherwise updates it with the resourceVersion it read,
 // re-reading on a conflict. An existing marker is replaced: a move that
-// observed the old value must not clear this marking.
-func (s *ConfigMapStateStore) MarkBad(ctx context.Context) error {
+// observed the old value must not clear this marking. The fault gets the same
+// value.
+func (s *ConfigMapStateStore) MarkBad(ctx context.Context, fault bool) error {
 	ctx, span := otel.Tracer("nebari-user-secrets").Start(ctx, "guard.MarkBad")
 	defer span.End()
-	err := s.markBad(ctx)
+	err := s.markBad(ctx, fault)
 	if err != nil {
 		span.RecordError(err)
 	}
 	return err
 }
 
-func (s *ConfigMapStateStore) markBad(ctx context.Context) error {
+func (s *ConfigMapStateStore) markBad(ctx context.Context, fault bool) error {
 	cms := s.c.CoreV1().ConfigMaps(s.namespace)
 	marker := rand.Text()
 	for range maxAdvanceAttempts {
@@ -273,6 +344,9 @@ func (s *ConfigMapStateStore) markBad(ctx context.Context) error {
 			cm = &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: guardStateName, Namespace: s.namespace},
 				Data:       map[string]string{keyBadMarker: marker},
+			}
+			if fault {
+				cm.Data[keyFaultPrefix+s.replica] = marker
 			}
 			_, err = cms.Create(ctx, cm, metav1.CreateOptions{})
 			if apierrors.IsAlreadyExists(err) {
@@ -290,6 +364,10 @@ func (s *ConfigMapStateStore) markBad(ctx context.Context) error {
 			cm.Data = map[string]string{}
 		}
 		cm.Data[keyBadMarker] = marker
+		delete(cm.Data, keyFaultPrefix+s.replica)
+		if fault {
+			cm.Data[keyFaultPrefix+s.replica] = marker
+		}
 		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 		if apierrors.IsConflict(err) {
 			continue

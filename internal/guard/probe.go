@@ -286,6 +286,7 @@ const (
 	classDenied      = "denied"
 	classPodSecurity = "pod_security"
 	classRBAC        = "rbac"
+	classQuota       = "quota"
 	classServer      = "server_error"
 	classAPI         = "api_error"
 	classTimeout     = "timeout"
@@ -325,6 +326,9 @@ func classify(err error) string {
 			return classPodSecurity
 		case apierrors.IsForbidden(err) && strings.Contains(msg, "cannot create resource"):
 			return classRBAC
+		case apierrors.IsForbidden(err) && strings.Contains(msg, "exceeded quota: "):
+			// Quota also counts dry-run creates; it says nothing about the policies.
+			return classQuota
 		}
 		return classDenied
 	}

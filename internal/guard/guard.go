@@ -43,6 +43,16 @@ const (
 	// moves, covering clock skew and the lag before a binding change takes
 	// effect on every API server.
 	VerifiedSinceMargin = 30 * time.Second
+	// evaluateTimeout bounds one evaluation's reads, probes and move, and
+	// flushTimeout one marker write, so a hanging API server cannot keep an old
+	// verdict in place.
+	evaluateTimeout = 90 * time.Second
+	flushTimeout    = 10 * time.Second
+	// FaultTTL is how long another replica's fault counts after its value was
+	// last seen to change. A replica that still sees the fault refreshes it at
+	// least every RetryMax plus one evaluation (TestRunTimingInvariants); one
+	// that does not is gone.
+	FaultTTL = 3 * time.Minute
 	// syncPollInterval is how often Run checks, until both caches have synced,
 	// whether they have, so the first full evaluation does not wait for the
 	// EvaluateInterval tick.
@@ -59,10 +69,11 @@ const (
 	reasonOverridden   = "guard.mode is unverified"
 	reasonNotEvaluated = "not evaluated yet"
 	reasonObjectsMoved = "guard objects changed"
+	reasonOtherReplica = "another replica reports a failed probe"
 )
 
-// changeNotifier is implemented by InformerWatcher. Run evaluates on its
-// events when the AdmissionWatcher provides it.
+// changeNotifier is implemented by InformerWatcher and ConfigMapStateStore. Run
+// reacts to their events when the AdmissionWatcher and StateStore provide it.
 type changeNotifier interface {
 	Changed() <-chan struct{}
 }
@@ -92,13 +103,15 @@ type Guard struct {
 	// the state changes.
 	mu            sync.Mutex
 	state         GuardState
-	announced     bool      // the first GuardChanged has been emitted
-	unknownSince  time.Time // local time the current unknown state began
-	graceOK       bool      // the current unknown state may keep allowing for grace
-	sawBad        bool      // confirmed_bad seen since verifiedSince last moved
-	markPending   bool      // a confirmed_bad was applied and its marker is not yet written
-	verifiedFP    string    // fingerprint of the snapshot the current verified state was based on
-	verifiedSince time.Time // high-water mark of every value written or observed
+	announced     bool                 // the first GuardChanged has been emitted
+	unknownSince  time.Time            // local time the current unknown state began
+	graceOK       bool                 // the current unknown state may keep allowing for grace
+	sawBad        bool                 // confirmed_bad seen since verifiedSince last moved
+	markPending   bool                 // a confirmed_bad was applied and its marker is not yet written
+	faulty        bool                 // this replica's last concluded probes were wrong; its fault is stored
+	faults        map[string]seenFault // the other replicas' faults at the last live read
+	verifiedFP    string               // fingerprint of the snapshot the current verified state was based on
+	verifiedSince time.Time            // high-water mark of every value written or observed
 }
 
 // NewGuard builds a guard. mode is ModeEnforced or ModeOverridden (config
@@ -119,11 +132,19 @@ func NewGuard(w AdmissionWatcher, p Prober, expected Expectation, wantCreators m
 	return g
 }
 
+// seenFault is another replica's fault value and the local time it was first read.
+type seenFault struct {
+	value string
+	at    time.Time
+}
+
 // outcome is one evaluation's verdict before it is applied.
 type outcome struct {
 	state, reason string
 	fp            string       // fingerprint of the snapshot a verified verdict is based on
 	movePending   bool         // verifiedSince must move and has not
+	fault         bool         // this replica's own probes had a wrong outcome
+	probesPassed  bool         // this replica's own probes all had the right outcome
 	stored        *StoredState // the guard-state after this evaluation, when known
 	err           error        // for the span only, never for the reason
 }
@@ -166,7 +187,9 @@ func (g *Guard) Evaluate(ctx context.Context) GuardState {
 	sawBad := g.sawBad
 	g.mu.Unlock()
 
-	o := g.check(ctx, sawBad)
+	cctx, cancel := context.WithTimeout(ctx, evaluateTimeout)
+	o := g.check(cctx, sawBad)
+	cancel()
 	if o.err != nil {
 		span.RecordError(o.err)
 	}
@@ -189,13 +212,15 @@ func (g *Guard) Evaluate(ctx context.Context) GuardState {
 // last write. It must not be called with mu held: MarkBad is a network call.
 func (g *Guard) flushMark(ctx context.Context) error {
 	g.mu.Lock()
-	pending := g.markPending
+	pending, fault := g.markPending, g.faulty
 	g.markPending = false
 	g.mu.Unlock()
 	if !pending {
 		return nil
 	}
-	if err := g.store.MarkBad(ctx); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, flushTimeout)
+	defer cancel()
+	if err := g.store.MarkBad(ctx, fault); err != nil {
 		g.mu.Lock()
 		g.markPending = true
 		g.mu.Unlock()
@@ -215,12 +240,66 @@ func (g *Guard) recheck(o outcome) outcome {
 	}
 	s := g.snapshot()
 	if ok, reason := g.expected.Compare(s.p, s.b, s.cm, g.wantCM); !ok {
-		return outcome{state: StateConfirmedBad, reason: reason}
+		return outcome{state: StateConfirmedBad, reason: reason, fault: o.fault}
+	}
+	if st, _ := g.store.Stored(); o.state == StateVerified && g.activeFault(st) {
+		return outcome{state: StateUnknown, reason: reasonOtherReplica, movePending: true, probesPassed: true}
 	}
 	if o.state == StateVerified && fingerprint(s.p, s.b, s.cm) != o.fp {
 		return outcome{state: StateUnknown, reason: reasonObjectsMoved, movePending: true}
 	}
 	return o
+}
+
+// observeFaults records the other replicas' faults from a live read. It returns
+// those whose value has not changed for FaultTTL, and whether any other is left.
+func (g *Guard) observeFaults(st StoredState) (expired map[string]string, active bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now, seen := g.now(), map[string]seenFault{}
+	expired = map[string]string{}
+	for id, v := range st.Faults {
+		f, ok := g.faults[id]
+		if !ok || f.value != v {
+			f = seenFault{value: v, at: now}
+		}
+		seen[id] = f
+		if now.Sub(f.at) >= FaultTTL {
+			expired[id] = v
+		} else {
+			active = true
+		}
+	}
+	g.faults = seen
+	return expired, active
+}
+
+// activeFault reports whether st, from the cache, has a fault that was not seen
+// to expire. The caller holds mu.
+func (g *Guard) activeFault(st StoredState) bool {
+	for id, v := range st.Faults {
+		if f, ok := g.faults[id]; !ok || f.value != v || g.now().Sub(f.at) < FaultTTL {
+			return true
+		}
+	}
+	return false
+}
+
+// judge returns ok when every probe had the right outcome, and otherwise the
+// verdict. A concluded wrong outcome is confirmed bad whatever the other probes did.
+func judge(res ProbeResult) (o outcome, ok bool) {
+	switch {
+	case res.Labelled.Outcome == OutcomeAdmitted:
+		return outcome{state: StateConfirmedBad, reason: "labelled probe admitted", fault: true}, false
+	case res.Unlabelled.Outcome == OutcomeAdmitted:
+		return outcome{state: StateConfirmedBad, reason: "unlabelled probe admitted", fault: true}, false
+	case res.Canary.Outcome == OutcomeDenied:
+		return outcome{state: StateConfirmedBad, reason: "canary probe denied", fault: true}, false
+	case res.Labelled.Outcome != OutcomeDeniedAsExpected || res.Unlabelled.Outcome != OutcomeDeniedAsExpected ||
+		res.Canary.Outcome != OutcomeAdmitted:
+		return outcome{state: StateUnknown, reason: "probe inconclusive: " + res.Detail()}, false
+	}
+	return outcome{}, true
 }
 
 // check computes the verdict without holding mu: it makes network calls.
@@ -231,38 +310,44 @@ func (g *Guard) check(ctx context.Context, sawBad bool) outcome {
 	if !g.store.Synced() {
 		return outcome{state: StateUnknown, reason: "guard state not synced"}
 	}
-	s := g.snapshot()
-	if ok, reason := g.expected.Compare(s.p, s.b, s.cm, g.wantCM); !ok {
+	// Live, not from the caches: those keep their last content while a watch is
+	// broken, and would hide a change for as long.
+	p, b, cm, err := g.w.Live(ctx)
+	if err != nil {
+		return outcome{state: StateUnknown, reason: "guard objects unreadable", err: err}
+	}
+	if ok, reason := g.expected.Compare(p, b, cm, g.wantCM); !ok {
 		return outcome{state: StateConfirmedBad, reason: reason}
 	}
 
-	fp := fingerprint(s.p, s.b, s.cm)
-	stored, has := g.store.Stored()
-	move := sawBad || !has || stored.BadMarker != "" || stored.Fingerprint != fp || stored.VerifiedSince.IsZero()
+	fp := fingerprint(p, b, cm)
+	stored, has, err := g.store.Load(ctx)
+	if err != nil {
+		return outcome{state: StateUnknown, reason: "guard state unreadable", movePending: sawBad, err: err}
+	}
+	move := sawBad || !has || stored.BadMarker != "" || len(stored.Faults) > 0 || stored.Fingerprint != fp || stored.VerifiedSince.IsZero()
 
 	res, err := g.p.Probe(ctx)
 	if err != nil {
 		return outcome{state: StateUnknown, reason: "probe did not complete", movePending: move, err: err}
 	}
-	// A concluded wrong outcome is confirmed bad whatever the other probes did.
-	switch {
-	case res.Labelled.Outcome == OutcomeAdmitted:
-		return outcome{state: StateConfirmedBad, reason: "labelled probe admitted"}
-	case res.Unlabelled.Outcome == OutcomeAdmitted:
-		return outcome{state: StateConfirmedBad, reason: "unlabelled probe admitted"}
-	case res.Canary.Outcome == OutcomeDenied:
-		return outcome{state: StateConfirmedBad, reason: "canary probe denied"}
-	}
-	if res.Labelled.Outcome != OutcomeDeniedAsExpected || res.Unlabelled.Outcome != OutcomeDeniedAsExpected ||
-		res.Canary.Outcome != OutcomeAdmitted {
-		return outcome{state: StateUnknown, reason: "probe inconclusive: " + res.Detail(), movePending: move}
+	if o, ok := judge(res); !ok {
+		o.movePending = move
+		return o
 	}
 
 	// Re-read the stored state now that the probes passed: the marker observed
 	// here, before the server time is read, is the only one this move may
 	// clear.
-	stored, has = g.store.Stored()
-	move = sawBad || !has || stored.BadMarker != "" || stored.Fingerprint != fp || stored.VerifiedSince.IsZero()
+	stored, has, err = g.store.Load(ctx)
+	if err != nil {
+		return outcome{state: StateUnknown, reason: "guard state unreadable", movePending: move, probesPassed: true, err: err}
+	}
+	expired, active := g.observeFaults(stored)
+	if active {
+		return outcome{state: StateUnknown, reason: reasonOtherReplica, movePending: true, probesPassed: true}
+	}
+	move = sawBad || !has || stored.BadMarker != "" || len(expired) > 0 || stored.Fingerprint != fp || stored.VerifiedSince.IsZero()
 	if !move {
 		return outcome{state: StateVerified, fp: fp, stored: &stored}
 	}
@@ -280,11 +365,11 @@ func (g *Guard) check(ctx context.Context, sawBad bool) outcome {
 		return outcome{state: StateUnknown, reason: "guard state: server time unavailable", movePending: true,
 			err: errors.New("zero server time")}
 	}
-	st, err := g.store.Advance(ctx, fp, serverNow.Add(VerifiedSinceMargin), observed)
+	st, err := g.store.Advance(ctx, fp, serverNow.Add(VerifiedSinceMargin), observed, expired)
 	if err != nil {
 		return outcome{state: StateUnknown, reason: "guard state write failed", movePending: true, err: err}
 	}
-	if st.BadMarker != "" {
+	if st.BadMarker != "" || len(st.Faults) > 0 {
 		// Some replica saw confirmed_bad after this move's observation: the
 		// move was written (forward only) but cannot count; the next
 		// evaluation moves again.
@@ -323,6 +408,22 @@ func (g *Guard) onChange(ctx context.Context) {
 	}
 }
 
+// onStoreChange reacts to a guard-state event: another replica's fault stops
+// delivery here at once. It reports whether it did.
+func (g *Guard) onStoreChange(ctx context.Context) bool {
+	if g.mode == ModeOverridden {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delivering := g.state.State == StateVerified || (g.state.State == StateUnknown && g.graceOK)
+	if st, _ := g.store.Stored(); !delivering || !g.activeFault(st) {
+		return false
+	}
+	g.applyLocked(ctx, outcome{state: StateUnknown, reason: reasonOtherReplica, movePending: true})
+	return true
+}
+
 // apply records the verdict and emits GuardChanged on a change. With recheck,
 // the verdict is first checked against the current snapshot under mu.
 func (g *Guard) apply(ctx context.Context, o outcome, recheck bool) GuardState {
@@ -348,13 +449,22 @@ func (g *Guard) applyLocked(ctx context.Context, o outcome) GuardState {
 		if o.movePending {
 			g.graceOK = false
 		}
+		// A stored fault is refreshed until this replica's probes pass, then
+		// removed even if something else still prevents verified: two replicas
+		// must not keep waiting for each other.
+		if g.faulty {
+			g.faulty = !o.probesPassed
+			g.markPending = true
+		}
 	case StateConfirmedBad:
 		g.sawBad = true
+		g.faulty = g.faulty || o.fault
 		g.markPending = true // written by Evaluate's flushMark, outside mu
 	case StateVerified:
 		g.verifiedFP = o.fp
 		if o.stored != nil {
-			g.sawBad = false
+			// The move behind this verdict also covers a marker not yet written.
+			g.sawBad, g.faulty, g.markPending = false, false, false
 			if o.stored.VerifiedSince.After(g.verifiedSince) {
 				g.verifiedSince = o.stored.VerifiedSince
 			}
@@ -414,6 +524,7 @@ type timerKind int
 const (
 	timerSettle timerKind = iota
 	timerRetry
+	timerTick
 )
 
 // timer is the part of time.Timer Run uses.
@@ -476,16 +587,19 @@ func (g *Guard) Run(ctx context.Context) error {
 	if n, ok := g.w.(changeNotifier); ok {
 		changed = n.Changed()
 	}
+	var storeChanged <-chan struct{}
+	if n, ok := g.store.(changeNotifier); ok {
+		storeChanged = n.Changed()
+	}
 	var syncTick <-chan time.Time
 	if g.mode != ModeOverridden && !g.synced() {
 		t := time.NewTicker(syncPollInterval)
 		defer t.Stop()
 		syncTick = t.C
 	}
-	ticker := time.NewTicker(EvaluateInterval)
-	defer ticker.Stop()
 
 	var settle, retry timer
+	tick := g.newTimer(timerTick, EvaluateInterval)
 	stop := func(t *timer) {
 		if *t != nil {
 			(*t).Stop()
@@ -494,6 +608,7 @@ func (g *Guard) Run(ctx context.Context) error {
 	}
 	defer stop(&settle)
 	defer stop(&retry)
+	defer stop(&tick)
 	timerC := func(t timer) <-chan time.Time {
 		if t == nil {
 			return nil
@@ -517,6 +632,12 @@ func (g *Guard) Run(ctx context.Context) error {
 			backoff = RetryInitial
 			stop(&settle)
 			settle = g.newTimer(timerSettle, SettleDelay)
+		case <-storeChanged:
+			// Only a fault that stopped delivery here asks for an evaluation:
+			// this replica's own writes also arrive here.
+			if g.onStoreChange(ctx) {
+				request()
+			}
 		case <-timerC(settle):
 			settle = nil
 			request()
@@ -536,7 +657,8 @@ func (g *Guard) Run(ctx context.Context) error {
 				syncTick = nil
 				request()
 			}
-		case <-ticker.C:
+		case <-timerC(tick):
+			tick = g.newTimer(timerTick, EvaluateInterval)
 			request()
 		}
 	}

@@ -2,10 +2,13 @@ package guard
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"go.opentelemetry.io/otel"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -21,6 +24,10 @@ type AdmissionWatcher interface {
 	Bindings() (guard, creators *admissionregistrationv1.ValidatingAdmissionPolicyBinding, ok bool)
 	Creators() (*corev1.ConfigMap, bool)
 	Synced() bool
+	// Live reads the objects from the API server. A missing object is nil; any
+	// other failure is an error. The cached accessors above can be out of date
+	// for as long as a watch is broken, so a verdict must rest on this.
+	Live(ctx context.Context) (Policies, Bindings, *corev1.ConfigMap, error)
 }
 
 // InformerWatcher watches the two policies, the two bindings and the
@@ -28,6 +35,7 @@ type AdmissionWatcher interface {
 // metadata.name field selector, so a reader role can grant list and watch by
 // resourceNames.
 type InformerWatcher struct {
+	c         kubernetes.Interface
 	namespace string
 	changed   chan struct{}
 
@@ -38,7 +46,7 @@ type InformerWatcher struct {
 
 // NewInformerWatcher builds the informers; call Start to run them.
 func NewInformerWatcher(c kubernetes.Interface, namespace string) *InformerWatcher {
-	w := &InformerWatcher{namespace: namespace, changed: make(chan struct{}, 1)}
+	w := &InformerWatcher{c: c, namespace: namespace, changed: make(chan struct{}, 1)}
 	policies := c.AdmissionregistrationV1().ValidatingAdmissionPolicies()
 	bindings := c.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings()
 	cms := c.CoreV1().ConfigMaps(namespace)
@@ -99,6 +107,12 @@ func (w *InformerWatcher) informer(c kubernetes.Interface, example runtime.Objec
 		UpdateFunc: func(_, _ any) { notify() },
 		DeleteFunc: func(any) { notify() },
 	})
+	// A broken watch leaves the cache as it was: ask for an evaluation, which
+	// reads the live objects.
+	_ = inf.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
+		cache.DefaultWatchErrorHandler(ctx, r, err)
+		notify()
+	})
 	return inf
 }
 
@@ -112,7 +126,8 @@ func (w *InformerWatcher) Start(ctx context.Context) {
 	}
 }
 
-// Changed signals that a watched object was added, updated or deleted. The
+// Changed signals that a watched object was added, updated or deleted, or that
+// a watch failed. The
 // channel is buffered with capacity 1 and sent to without blocking, so events
 // coalesce.
 func (w *InformerWatcher) Changed() <-chan struct{} { return w.changed }
@@ -129,6 +144,41 @@ func (w *InformerWatcher) Synced() bool {
 
 func (w *InformerWatcher) all() []cache.SharedIndexInformer {
 	return []cache.SharedIndexInformer{w.policyGuard, w.policyCreators, w.bindingGuard, w.bindingCreators, w.configMap}
+}
+
+// Live implements AdmissionWatcher.
+func (w *InformerWatcher) Live(ctx context.Context) (Policies, Bindings, *corev1.ConfigMap, error) {
+	ctx, span := otel.Tracer("nebari-user-secrets").Start(ctx, "guard.Live")
+	defer span.End()
+	ar := w.c.AdmissionregistrationV1()
+	var p Policies
+	var b Bindings
+	var cm *corev1.ConfigMap
+	err := errors.Join(
+		getLive(ctx, ar.ValidatingAdmissionPolicies().Get, guardName, &p.Guard),
+		getLive(ctx, ar.ValidatingAdmissionPolicies().Get, creatorsName, &p.Creators),
+		getLive(ctx, ar.ValidatingAdmissionPolicyBindings().Get, guardName, &b.Guard),
+		getLive(ctx, ar.ValidatingAdmissionPolicyBindings().Get, creatorsName, &b.Creators),
+		getLive(ctx, w.c.CoreV1().ConfigMaps(w.namespace).Get, creatorsName, &cm),
+	)
+	if err != nil {
+		span.RecordError(err)
+		return Policies{}, Bindings{}, nil, err
+	}
+	return p, b, cm, nil
+}
+
+// getLive stores the named object in out, or leaves it nil when there is none.
+func getLive[T any](ctx context.Context, get func(context.Context, string, metav1.GetOptions) (*T, error), name string, out **T) error {
+	o, err := get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", name, err)
+	}
+	*out = o
+	return nil
 }
 
 // Policies returns deep copies of the two policies.

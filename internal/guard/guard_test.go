@@ -46,6 +46,21 @@ type fakeWatcher struct {
 	changed chan struct{}
 	// onCreators, when set, runs after each Creators() read, outside w.mu.
 	onCreators func()
+	liveErr    error
+	liveCM     *corev1.ConfigMap // set: the API server's ConfigMap, newer than the cached one
+}
+
+func (w *fakeWatcher) Live(context.Context) (Policies, Bindings, *corev1.ConfigMap, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.liveErr != nil {
+		return Policies{}, Bindings{}, nil, w.liveErr
+	}
+	cm := w.cm
+	if w.liveCM != nil {
+		cm = w.liveCM
+	}
+	return w.p, w.b, cm, nil
 }
 
 func (w *fakeWatcher) Policies() (g, c *admissionregistrationv1.ValidatingAdmissionPolicy, ok bool) {
@@ -131,6 +146,8 @@ type fakeStore struct {
 	advErr    error
 	advances  int
 	markErr   error
+	loadErr   error
+	lagging   bool // the watch has delivered nothing yet: Stored finds no state
 	marks     int
 	// onServerNow, when set, runs in ServerNow outside s.mu: another replica
 	// acting between this replica's observation and its write.
@@ -144,10 +161,19 @@ func (s *fakeStore) Synced() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.s
 func (s *fakeStore) Stored() (StoredState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stored == nil {
+	if s.stored == nil || s.lagging {
 		return StoredState{}, false
 	}
 	return *s.stored, true
+}
+
+func (s *fakeStore) Load(context.Context) (StoredState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stored == nil {
+		return StoredState{}, false, s.loadErr
+	}
+	return *s.stored, true, s.loadErr
 }
 
 func (s *fakeStore) ServerNow(context.Context) (time.Time, error) {
@@ -162,7 +188,9 @@ func (s *fakeStore) ServerNow(context.Context) (time.Time, error) {
 	return s.serverNow, s.nowErr
 }
 
-func (s *fakeStore) Advance(_ context.Context, fp string, vs time.Time, observed string) (StoredState, error) {
+func (s *fakeStore) Advance(_ context.Context, fp string, vs time.Time, observed string,
+	expired map[string]string,
+) (StoredState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.advErr != nil {
@@ -177,12 +205,17 @@ func (s *fakeStore) Advance(_ context.Context, fp string, vs time.Time, observed
 		if s.stored.BadMarker != observed { // a newer marking is kept
 			next.BadMarker = s.stored.BadMarker
 		}
+		for id, v := range s.stored.Faults {
+			if expired[id] != v {
+				next.Faults = map[string]string{id: v} // the tests use one
+			}
+		}
 	}
 	s.stored = &next
 	return next, nil
 }
 
-func (s *fakeStore) MarkBad(context.Context) error {
+func (s *fakeStore) MarkBad(context.Context, bool) error {
 	s.mu.Lock()
 	hook := s.onMark
 	s.mu.Unlock()
@@ -754,7 +787,7 @@ func TestGuard(t *testing.T) {
 					wantState: "confirmed_bad", wantAudits: 2, wantAdvances: 1, wantProbeCalls: -1,
 					wantBadSeen: boolp(true), wantMarks: intp(2)},
 				{name: "B's Advance with observed m1 keeps m2", do: func(e *env) {
-					st, err := e.s.Advance(context.Background(), "fp-b", server0.Add(time.Hour), "m1")
+					st, err := e.s.Advance(context.Background(), "fp-b", server0.Add(time.Hour), "m1", nil)
 					if err != nil || st.BadMarker != "m2" {
 						t.Errorf("B's Advance = %+v, %v; want marker m2 kept", st, err)
 					}
@@ -1375,14 +1408,18 @@ func (f *fakeTimer) isStopped() bool { f.mu.Lock(); defer f.mu.Unlock(); return 
 func (f *fakeTimer) fire() { f.c <- time.Time{} }
 
 // fakeTimers records every timer Run makes, in order.
-type fakeTimers struct{ made chan *fakeTimer }
+type fakeTimers struct{ made, ticks chan *fakeTimer }
 
 // useFakeTimers replaces the guard's timers; call it before Run.
 func useFakeTimers(e *env) *fakeTimers {
-	ft := &fakeTimers{made: make(chan *fakeTimer, 64)}
+	ft := &fakeTimers{made: make(chan *fakeTimer, 64), ticks: make(chan *fakeTimer, 64)}
 	e.g.newTimer = func(k timerKind, d time.Duration) timer {
 		tm := &fakeTimer{kind: k, d: d, c: make(chan time.Time, 1)}
-		ft.made <- tm
+		if k == timerTick {
+			ft.ticks <- tm
+		} else {
+			ft.made <- tm
+		}
 		return tm
 	}
 	return ft
@@ -1667,6 +1704,9 @@ func TestRunTimingInvariants(t *testing.T) {
 		{name: "SettleDelay is longer than the API server's policy refresh", ok: SettleDelay > apiServerPolicyRefresh},
 		{name: "RetryInitial >= SettleDelay: no retry probes inside the settle window", ok: RetryInitial >= SettleDelay},
 		{name: "RetryMax >= RetryInitial", ok: RetryMax >= RetryInitial},
+		{name: "a live fault is refreshed before it expires",
+			ok: FaultTTL > RetryMax+evaluateTimeout+2*flushTimeout},
+		{name: "the probes fit in an evaluation", ok: evaluateTimeout > 3*probeTimeout},
 		{name: "RetryMax < EvaluateInterval: a bad state retries sooner than the verified tick",
 			ok: RetryMax < EvaluateInterval},
 	}
