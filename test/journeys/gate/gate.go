@@ -29,15 +29,17 @@ type Release struct {
 
 var (
 	commitRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	tagRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+	// Any other name makes the deploy action build that ref from source instead
+	// of downloading a release and checking its attestation.
+	tagRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 )
 
 // GitHubOutput renders r as $GITHUB_OUTPUT lines. It rejects a tag or commit
-// that is not a plain tag name or 40 lowercase hex digits, so an API value
+// that is not vX.Y.Z or 40 lowercase hex digits, so an API value
 // cannot add or override output lines.
 func (r Release) GitHubOutput() (string, error) {
 	if !tagRE.MatchString(r.Tag) {
-		return "", fmt.Errorf("release tag %q is not a plain tag name", r.Tag)
+		return "", fmt.Errorf("release tag %q is not vX.Y.Z", r.Tag)
 	}
 	if !commitRE.MatchString(r.Commit) {
 		return "", fmt.Errorf("release commit %q is not 40 lowercase hex digits", r.Commit)

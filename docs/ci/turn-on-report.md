@@ -10,14 +10,15 @@ Written 2026-11-26 and brought up to date 2026-12-23, for the decision to change
 
 **Available:** yes. The repository is public, and a merge queue is a ruleset rule on `main`.
 
-**Proposed ruleset** (an update to ruleset `main`, id 27031502). It keeps the existing rules (no deletion, no force push, one approval, squash only) and adds required checks and a merge queue:
+**Proposed ruleset** (an update to ruleset `main`, id 27031502). It keeps the existing rules (no deletion, no force push, one approval, squash only), makes the approval rule stricter, and adds required checks and a merge queue:
 
 ```json
 {
+  "bypass_actors": [{"actor_id": null, "actor_type": "OrganizationAdmin", "bypass_mode": "always"}],
   "rules": [
     {"type": "deletion"},
     {"type": "non_fast_forward"},
-    {"type": "pull_request", "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": false, "required_reviewers": [], "require_code_owner_review": false, "dismissal_restriction": {"enabled": false, "allowed_actors": []}, "require_last_push_approval": false, "required_review_thread_resolution": false, "require_extra_approval_for_unattributed_changes": true, "allowed_merge_methods": ["squash"]}},
+    {"type": "pull_request", "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true, "required_reviewers": [], "require_code_owner_review": false, "dismissal_restriction": {"enabled": false, "allowed_actors": []}, "require_last_push_approval": true, "required_review_thread_resolution": false, "require_extra_approval_for_unattributed_changes": true, "allowed_merge_methods": ["squash"]}},
     {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": false, "required_status_checks": [
       {"context": "tier1", "integration_id": 15368},
       {"context": "tier2-e2e", "integration_id": 15368},
@@ -32,8 +33,9 @@ Written 2026-11-26 and brought up to date 2026-12-23, for the decision to change
 ```
 
 - **Checks:** the five Tier 1 and Tier 2 checks, which run on `pull_request` and `merge_group`, and `tier3`, which reports skipped on pull requests and does a full run in the queue. GitHub requires `merge_group` triggers for every required check, or the queue waits for a check that never reports ([managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#triggering-merge-group-checks-with-github-actions)); `ci.yml` and `journeys.yml` both have it.
-- **`integration_id` 15368** is the GitHub Actions app, so a status of the same name from anything else does not count.
-- **Consider also `dismiss_stale_reviews_on_push: true`.** Today an approval stays valid when more commits are pushed after it.
+- **`integration_id` 15368** is the GitHub Actions app, so a status of the same name from anything else does not count. It does not say which workflow reported it: a pull request can change a workflow, or add one with a job called `tier3`. The control for that is the review of `.github/workflows`. `TestRequiredChecksCannotBeSwitchedOff` in Tier 1 makes a change to the two check workflows visible, but the same pull request could change it too.
+- **Approvals:** `dismiss_stale_reviews_on_push` and `require_last_push_approval` change to `true`. Today an approval stays valid when more commits are pushed after it, so an approved PR could still gain a change to the checks. With both on, someone other than the last pusher has to approve what is merged.
+- **Bypass:** organization admins can merge past every rule here, the checks and the queue included. The proposal keeps that as it is. With `bypass_mode` `pull_request` they could still do it on a pull request but not push to `main` directly; with an empty list nobody could.
 - **Build concurrency 2, merge size 1 to 5:** from the throughput section below. The 5-minute wait has no effect while the minimum is 1.
 - **`ALLGREEN`** ("only merge non-failing pull requests"): every PR in a group must pass, so one bad PR does not ride in on a passing group.
 - **Check timeout 100 minutes:** above Tier 3's 90-minute job limit, so the queue never gives up on a run that can still pass. The slowest measured Tier 3 job was 29 min 6 s, the failed NIC deploy below.

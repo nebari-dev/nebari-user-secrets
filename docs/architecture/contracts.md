@@ -99,6 +99,7 @@
 **Owner:** nebari-user-secrets (`.github/workflows/ci.yml`, `.github/workflows/journeys.yml`) · **Consumers:** the `main` ruleset and merge queue (set by the user)
 **Promises:** The CI jobs report these check names: `tier1`, `tier2-e2e`, `tier2-policy (v1.30.13)`, `tier2-policy (v1.32.11)`, `tier2-policy (v1.34.3)` and `tier3`. The `tier2-policy` names are `tier2-policy (<version>)` for each version in `POLICY_K8S_VERSIONS`, so changing that pin changes the names. Every check runs on `pull_request`, `merge_group`, `v*` tags and `workflow_dispatch` (`tier3` reports as skipped on `pull_request`), reads no secret other than the workflow's own `GITHUB_TOKEN`, and its job summary shows the commit (and merge queue head and base), every pin and the tier's catalog checks; `tier3`'s also shows the NIC release. `tier3` installs the latest NIC release, and fails when that release lacks `NIC_REQUIRED_COMMIT` or the GitHub API cannot say which it is (after retries).
 **Errors:** The ruleset matches checks by name, so a renamed job, or a changed `POLICY_K8S_VERSIONS`, leaves a required check waiting forever. Renaming a job or changing the versions is a contract change: update this entry and the ruleset together.
+**Verified by:** `TestRequiredChecksCannotBeSwitchedOff`: the triggers, job names, conditions and token permissions of both workflows, and that each job ends with a summary that can fail it.
 **Since:** 2026-11-24 (spec: docs/superpowers/specs/2026-11-24-ci-tiers-design.md)
 
 ### Make targets for the kind tiers

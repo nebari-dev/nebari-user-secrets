@@ -1,4 +1,5 @@
-# Tier 3 chart values: what a Nebari install sets, for the NIC of
+# Test only: do not copy these values for a real install, because of
+# allowPlaintextJWKS below. Tier 3 chart values for the NIC of
 # test/journeys/nic-config.yaml (local provider, domain nebari.local, Keycloak
 # base path empty). The Tier 3
 # workflow copies this file into the chart directory it registers, and the
@@ -20,7 +21,9 @@ keycloak:
   # Longhorn SecurityPolicy remoteJWKS). Tokens carry the external issuer,
   # which the Application sets in keycloak.issuers.
   # NIC serves them in the cluster on plain http only, which the chart accepts
-  # only with this opt-in. A real install should pass the public https URL; the
+  # only with this opt-in. With it, whoever can answer in Keycloak's place on
+  # the cluster network can sign in as any user, so a real install must pass
+  # the public https URL. Here that URL does not work: the
   # selfsigned certificate and nebari.local name of this throwaway cluster do
   # not resolve from a pod.
   allowPlaintextJWKS: true

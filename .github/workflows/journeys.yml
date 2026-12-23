@@ -111,6 +111,11 @@ jobs:
           echo "prepare $(date +%s)" >> "$RUNNER_TEMP/tier3-marks"
           : "${ISSUER_BASE:?the deploy action gave no keycloak-issuer-url}"
           : "${DOMAIN:?the deploy action gave no domain}"
+          # These go into GITHUB_ENV, where a line break would add a variable.
+          [[ "$ISSUER_BASE" =~ ^https://[a-z0-9.-]+$ && "$DOMAIN" =~ ^[a-z0-9.-]+$ ]] || {
+            echo "::error::unexpected keycloak-issuer-url or domain from the deploy action"
+            exit 1
+          }
           # The realm's issuer: Keycloak's external URL (KC_HOSTNAME) plus the realm.
           {
             echo "KEYCLOAK_ISSUER=${ISSUER_BASE}/realms/nebari"
