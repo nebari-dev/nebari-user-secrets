@@ -27,7 +27,6 @@ import (
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
 	"github.com/nebari-dev/nebari-user-secrets/internal/crypto"
 	"github.com/nebari-dev/nebari-user-secrets/internal/guard"
-	"github.com/nebari-dev/nebari-user-secrets/internal/httpapi"
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	"github.com/nebari-dev/nebari-user-secrets/internal/podidentity"
 	"github.com/nebari-dev/nebari-user-secrets/internal/registry"
@@ -114,16 +113,6 @@ func newTLSServer(addr string, h http.Handler, getCert certGetter) *http.Server 
 	return s
 }
 
-// serveResolve serves srv on its address with at most maxResolveConnsPerSource
-// connections per source address.
-func serveResolve(srv *http.Server) error {
-	ln, err := net.Listen("tcp", srv.Addr)
-	if err != nil {
-		return err
-	}
-	return srv.ServeTLS(newPerSourceListener(ln, maxResolveConnsPerSource), "", "")
-}
-
 // shutdownTimeout fits a resolve that is still running (20 s, and 5 s for its
 // status write) into the pod's default 30 s grace period.
 const shutdownTimeout = 28 * time.Second
@@ -168,28 +157,19 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	mgmt := httpapi.NewManagementHandler(verifier, b.manage, reg, g, logger)
-	resolve := httpapi.NewResolveHandler(b.pods, b.delivery, g, aud, logger)
-
 	certs, err := newCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile, logger)
 	if err != nil {
 		return err
 	}
-	var kekReady atomic.Bool
-	gate := &kekGate{}
-	resolveGate := &kekGate{refused: func(ctx context.Context) {
-		aud.ResolveDenied(ctx, model.PodIdentity{}, "kek_unavailable")
-	}}
+	apis := newAPIServers(verifier, b, reg, g, aud, certs.GetCertificate, logger)
 	onReady := func() {
-		gate.set(mgmt)
-		resolveGate.set(resolve)
-		kekReady.Store(true)
+		apis.open()
 		logger.Info("master key ready")
 	}
 
 	// Health first, so a slow API server during bootstrap still leaves the
 	// pod with /healthz; /readyz stays 503 until the master key is loaded.
-	healthSrv := newHTTPServer(healthAddr, healthHandler(&kekReady))
+	healthSrv := newHTTPServer(healthAddr, healthHandler(&apis.opened))
 	errc := make(chan error, 3)
 	go func() { errc <- healthSrv.ListenAndServe() }()
 	// The guard runs in the background from here on: its informers and probes
@@ -200,11 +180,15 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 		return err
 	}
 
-	tlsSrv := newTLSServer(managementAddr, gate, certs.GetCertificate)
-	resolveSrv := newTLSServer(resolveAddr, resolveGate, certs.GetCertificate)
-
-	go func() { errc <- tlsSrv.ListenAndServeTLS("", "") }()
-	go func() { errc <- serveResolve(resolveSrv) }()
+	managementLn, err := net.Listen("tcp", apis.management.Addr)
+	if err != nil {
+		return err
+	}
+	resolveLn, err := net.Listen("tcp", apis.resolve.Addr)
+	if err != nil {
+		return err
+	}
+	apis.serve(managementLn, resolveLn, errc)
 	logger.Info("serving", "resolve", resolveAddr, "management", managementAddr, "health", healthAddr)
 
 	var serveErr error
@@ -214,9 +198,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	}
 	sc, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	for _, s := range []*http.Server{resolveSrv, tlsSrv, healthSrv} {
-		_ = s.Shutdown(sc)
-	}
+	shutdownAll(sc, apis.resolve, apis.management, healthSrv)
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		return serveErr
 	}

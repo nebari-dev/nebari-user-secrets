@@ -168,7 +168,8 @@ func (s *KubernetesSecretStore) Delete(ctx context.Context, ownerSub string) err
 }
 
 // allow reports whether a delivery write for k may go now, and if so records the
-// attempt. A failed write is not retried within the interval.
+// attempt. A failed write is not retried within the interval. After a failure the
+// next success may go at once.
 func (s *KubernetesSecretStore) allow(k deliveryKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -177,6 +178,10 @@ func (s *KubernetesSecretStore) allow(k deliveryKey) bool {
 		return false
 	}
 	s.lastSent[k] = now
+	if !k.ok {
+		k.ok = true
+		delete(s.lastSent, k)
+	}
 	return true
 }
 

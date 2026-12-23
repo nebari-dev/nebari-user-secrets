@@ -1,8 +1,10 @@
 package main
 
 import (
+	"log/slog"
 	"net"
 	"sync"
+	"time"
 )
 
 // maxResolveConnsPerSource caps the connections one source address, normally one
@@ -12,17 +14,19 @@ import (
 const maxResolveConnsPerSource = 8
 
 // perSourceListener closes a new connection at once when its source address
-// already holds limit of them.
+// already holds limit of them, and logs that at most once a minute.
 type perSourceListener struct {
 	net.Listener
 	limit int
+	log   *slog.Logger
 
-	mu   sync.Mutex
-	open map[string]int
+	mu     sync.Mutex
+	open   map[string]int
+	warned time.Time
 }
 
-func newPerSourceListener(ln net.Listener, limit int) *perSourceListener {
-	return &perSourceListener{Listener: ln, limit: limit, open: map[string]int{}}
+func newPerSourceListener(ln net.Listener, limit int, log *slog.Logger) *perSourceListener {
+	return &perSourceListener{Listener: ln, limit: limit, log: log, open: map[string]int{}}
 }
 
 // Accept implements net.Listener.
@@ -44,6 +48,10 @@ func (l *perSourceListener) take(src string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.open[src] >= l.limit {
+		if now := time.Now(); now.Sub(l.warned) >= time.Minute {
+			l.warned = now
+			l.log.Warn("connection refused: too many from one source address", "source", src, "limit", l.limit)
+		}
 		return false
 	}
 	l.open[src]++

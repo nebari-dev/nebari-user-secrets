@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -35,7 +38,8 @@ func TestPerSourceListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln := newPerSourceListener(inner, 2)
+	var logged bytes.Buffer
+	ln := newPerSourceListener(inner, 2, slog.New(slog.NewJSONHandler(&logged, nil)))
 	defer func() { _ = ln.Close() }()
 	closed := make(chan struct{})
 	go func() {
@@ -74,5 +78,10 @@ func TestPerSourceListener(t *testing.T) {
 	}
 	if _, ok := dialFrom(t, ln, "127.0.0.1"); ok {
 		t.Fatal("one close freed two places")
+	}
+	ln.mu.Lock()
+	defer ln.mu.Unlock()
+	if n := strings.Count(logged.String(), `"source":"127.0.0.1"`); n != 1 {
+		t.Fatalf("two refusals within a minute logged %d times, want once:\n%s", n, logged.String())
 	}
 }
