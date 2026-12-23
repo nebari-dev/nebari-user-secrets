@@ -478,7 +478,7 @@ func TestExpectationMatchesKustomize(t *testing.T) {
 			if got := b.Creators.Spec.ParamRef.Namespace; got != ns {
 				t.Errorf("rendered paramRef.namespace = %q, want %q", got, ns)
 			}
-			for _, name := range []string{"user-secrets-auth-delegator", "user-secrets-guard-reader"} {
+			for _, name := range []string{"user-secrets-token-reviewer", "user-secrets-guard-reader"} {
 				r, found := crb[name]
 				if !found {
 					t.Errorf("ClusterRoleBinding %s not rendered", name)

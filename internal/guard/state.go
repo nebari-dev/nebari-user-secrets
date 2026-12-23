@@ -107,6 +107,13 @@ type ConfigMapStateStore struct {
 func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMapStateStore {
 	cms := c.CoreV1().ConfigMaps(namespace)
 	sel := fields.OneTermEqualSelector("metadata.name", guardStateName).String()
+	watchFailed := make(chan struct{}, 1)
+	fail := func() {
+		select {
+		case watchFailed <- struct{}{}:
+		default:
+		}
+	}
 	lw := &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
 			o.FieldSelector = sel
@@ -114,11 +121,11 @@ func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMap
 		},
 		WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
 			o.FieldSelector = sel
-			return cms.Watch(ctx, o)
+			return openWatch(fail, func() (watch.Interface, error) { return cms.Watch(ctx, o) })
 		},
 	}
 	inf := cache.NewSharedIndexInformer(cache.ToListWatcherWithWatchListSemantics(lw, c), &corev1.ConfigMap{}, 0, cache.Indexers{})
-	s := &ConfigMapStateStore{c: c, namespace: namespace, replica: rand.Text(), changed: make(chan struct{}, 1), failed: make(chan struct{}, 1), inf: inf}
+	s := &ConfigMapStateStore{c: c, namespace: namespace, replica: rand.Text(), changed: make(chan struct{}, 1), failed: watchFailed, inf: inf}
 	notify := func() {
 		select {
 		case s.changed <- struct{}{}:
@@ -133,10 +140,7 @@ func NewConfigMapStateStore(c kubernetes.Interface, namespace string) *ConfigMap
 	// SetWatchErrorHandlerWithContext fails only on a started informer.
 	_ = inf.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
 		cache.DefaultWatchErrorHandler(ctx, r, err)
-		select {
-		case s.failed <- struct{}{}:
-		default:
-		}
+		fail()
 	})
 	return s
 }

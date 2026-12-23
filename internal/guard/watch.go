@@ -81,6 +81,12 @@ func (w *InformerWatcher) informer(c kubernetes.Interface, example runtime.Objec
 	list func(context.Context, metav1.ListOptions) (runtime.Object, error),
 	watchFn func(context.Context, metav1.ListOptions) (watch.Interface, error),
 ) cache.SharedIndexInformer {
+	notify := func() {
+		select {
+		case w.changed <- struct{}{}:
+		default:
+		}
+	}
 	sel := fields.OneTermEqualSelector("metadata.name", name).String()
 	lw := &cache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
@@ -89,18 +95,12 @@ func (w *InformerWatcher) informer(c kubernetes.Interface, example runtime.Objec
 		},
 		WatchFuncWithContext: func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
 			o.FieldSelector = sel
-			return watchFn(ctx, o)
+			return openWatch(notify, func() (watch.Interface, error) { return watchFn(ctx, o) })
 		},
 	}
 	// The wrapper tells the reflector when the client (the fake in tests) cannot
 	// stream an initial list, so it falls back to list-then-watch.
 	inf := cache.NewSharedIndexInformer(cache.ToListWatcherWithWatchListSemantics(lw, c), example, 0, cache.Indexers{})
-	notify := func() {
-		select {
-		case w.changed <- struct{}{}:
-		default:
-		}
-	}
 	// AddEventHandler fails only on a stopped informer, which these are not yet.
 	_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { notify() },
@@ -114,6 +114,17 @@ func (w *InformerWatcher) informer(c kubernetes.Interface, example runtime.Objec
 		notify()
 	})
 	return inf
+}
+
+// openWatch opens a watch and calls failed if that fails. The reflector retries
+// a refused connection and a 429 in a loop, without calling its watch error
+// handler (client-go v0.35.0 tools/cache/reflector.go:536-549).
+func openWatch(failed func(), open func() (watch.Interface, error)) (watch.Interface, error) {
+	w, err := open()
+	if err != nil {
+		failed()
+	}
+	return w, err
 }
 
 // Start runs the informers until ctx is done. It returns once they are started,

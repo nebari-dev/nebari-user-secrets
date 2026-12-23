@@ -25,7 +25,9 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/audit"
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
@@ -438,5 +440,42 @@ func (s *syncBuffer) String() string {
 func TestGuardGrace(t *testing.T) {
 	if guardGrace != 2*time.Minute {
 		t.Fatalf("guardGrace = %s, want 2m", guardGrace)
+	}
+}
+
+// Users' requests that fill their client's rate limit must not hold up the guard.
+func TestGuardHasItsOwnRateLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"x"}}`)
+	}))
+	defer srv.Close()
+	requests, guardOnly, err := newClients(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	for range 200 {
+		wg.Go(func() { _, _ = requests.CoreV1().ConfigMaps("ns").Get(ctx, "x", metav1.GetOptions{}) })
+	}
+	within := func(d time.Duration) context.Context {
+		c, stop := context.WithTimeout(ctx, d)
+		t.Cleanup(stop)
+		return c
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := requests.CoreV1().ConfigMaps("ns").Get(within(time.Second), "x", metav1.GetOptions{}); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the request client never filled up: this test proves nothing")
+		}
+	}
+	if _, err := guardOnly.CoreV1().ConfigMaps("ns").Get(within(time.Second), "x", metav1.GetOptions{}); err != nil {
+		t.Fatalf("the guard's client waits for the users' requests: %v", err)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/audit"
 	"github.com/nebari-dev/nebari-user-secrets/internal/auth"
@@ -126,7 +127,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("kubernetes config: %w", err)
 	}
-	cs, err := kubernetes.NewForConfig(rc)
+	cs, guardCS, err := newClients(rc)
 	if err != nil {
 		return fmt.Errorf("kubernetes client: %w", err)
 	}
@@ -139,7 +140,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 
 	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, jwksClient(), time.Now)
 	verifier := auth.NewSessionVerifier(keys, cfg.Keycloak.Issuers, cfg.Keycloak.ClientID, time.Now)
-	g, guardStarters, err := newGuard(cfg, cs, reg, aud)
+	g, guardStarters, err := newGuard(cfg, guardCS, reg, aud)
 	if err != nil {
 		return err
 	}
@@ -190,6 +191,21 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 		return serveErr
 	}
 	return nil
+}
+
+// newClients returns the client for users' requests and one for the guard. Each
+// has its own client-side rate limiter: with a shared one, any signed-in user
+// could keep the guard waiting until delivery stops for everyone.
+func newClients(rc *rest.Config) (requests, guardOnly kubernetes.Interface, err error) {
+	r, err := kubernetes.NewForConfig(rc)
+	if err != nil {
+		return nil, nil, err
+	}
+	g, err := kubernetes.NewForConfig(rc)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r, g, nil
 }
 
 // starter is a guard dependency that runs until ctx ends (the informers).

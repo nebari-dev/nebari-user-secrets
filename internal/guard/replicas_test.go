@@ -3,7 +3,9 @@ package guard
 import (
 	"context"
 	"errors"
+	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -194,35 +196,47 @@ func TestComparisonFailureDoesNotStopOtherReplicas(t *testing.T) {
 	cur.want(t, "new", StateVerified, true)
 }
 
+// The reflector retries these two without reporting them.
+var (
+	errThrottled = apierrors.NewTooManyRequests("slow down", 0)
+	errRefused   = &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+)
+
 // The caches keep their last content while a watch is broken. The watched
 // objects are changed so that no probe notices.
 func TestGuardWithBrokenWatch(t *testing.T) {
 	forbidden := apierrors.NewForbidden(cmGR, "", errors.New("no"))
 	tests := []struct {
 		name       string
-		readable   bool // the API still answers GETs
+		err        error // from the watch
+		readable   bool  // the API still answers GETs
 		wantState  string
 		wantAllows bool // at first; never after the grace period
 	}{
-		{"objects still readable: the change is found", true, StateConfirmedBad, false},
-		{"objects unreadable: unknown, for the grace period only", false, StateUnknown, true},
+		{"objects still readable: the change is found", forbidden, true, StateConfirmedBad, false},
+		{"too many requests", errThrottled, true, StateConfirmedBad, false},
+		{"connection refused", errRefused, true, StateConfirmedBad, false},
+		{"objects unreadable: unknown, for the grace period only", forbidden, false, StateUnknown, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			c := newFakeAPI(t)
 			const res, edited = "validatingadmissionpolicies", "1 == 1"
-			var broken, unreadable atomic.Bool
+			var broken, listBroken, unreadable atomic.Bool
+			var refused atomic.Int32
 			stops := make(chan func(), 100)
 			c.cs.PrependWatchReactor(res, func(k8stesting.Action) (bool, watch.Interface, error) {
 				if broken.Load() {
-					return true, nil, forbidden
+					refused.Add(1)
+					return true, nil, tc.err
 				}
 				fw := watch.NewRaceFreeFake()
 				stops <- fw.Stop
 				return true, fw, nil
 			})
 			c.cs.PrependReactor("list", res, func(k8stesting.Action) (bool, runtime.Object, error) {
-				return broken.Load(), nil, forbidden
+				return listBroken.Load(), nil, forbidden
 			})
 			c.cs.PrependReactor("get", res, func(k8stesting.Action) (bool, runtime.Object, error) {
 				return unreadable.Load(), nil, forbidden
@@ -230,21 +244,25 @@ func TestGuardWithBrokenWatch(t *testing.T) {
 			r := c.replica()
 			r.want(t, "start", StateVerified, true)
 			waitFor(t, "both watches", func() bool { return len(stops) == 2 })
-			for quiet := false; !quiet; { // the events of the initial list
+
+			// The reflectors list once more, which reports events, and then
+			// only retry. The test starts there.
+			broken.Store(true)
+			(<-stops)()
+			(<-stops)()
+			waitFor(t, "both watches to be refused", func() bool { return refused.Load() >= 2 })
+			listBroken.Store(true)
+			unreadable.Store(!tc.readable)
+			for quiet := false; !quiet; {
 				select {
 				case <-r.w.Changed():
 				case <-time.After(300 * time.Millisecond):
 					quiet = true
 				}
 			}
-
-			broken.Store(true)
-			unreadable.Store(!tc.readable)
-			(<-stops)()
-			(<-stops)()
 			select {
 			case <-r.w.Changed():
-			case <-time.After(5 * time.Second):
+			case <-time.After(20 * time.Second):
 				t.Fatal("a broken watch asked for no evaluation")
 			}
 			api := c.cs.AdmissionregistrationV1().ValidatingAdmissionPolicies()
@@ -322,15 +340,28 @@ func TestGuardRunReactsToStoreAndTick(t *testing.T) {
 
 // b's guard-state watch breaks, then a stores a fault. No timer fires in b.
 func TestGuardWithBrokenStoreWatch(t *testing.T) {
-	c := newFakeAPI(t)
 	forbidden := apierrors.NewForbidden(cmGR, "", errors.New("no"))
+	for name, watchErr := range map[string]error{
+		"forbidden": forbidden, "too many requests": errThrottled, "connection refused": errRefused,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			guardWithBrokenStoreWatch(t, watchErr)
+		})
+	}
+}
+
+func guardWithBrokenStoreWatch(t *testing.T, watchErr error) {
+	t.Helper()
+	c := newFakeAPI(t)
 	stateOnly := func(r k8stesting.ListRestrictions) bool {
 		return r.Fields.String() == "metadata.name="+guardStateName
 	}
 	a := c.replica()
 	a.want(t, "a starts", StateVerified, true)
 
-	var broken atomic.Bool
+	var broken, listBroken atomic.Bool
+	var refused atomic.Int32
 	stops := make(chan func(), 100)
 	c.cs.PrependWatchReactor("configmaps", func(act k8stesting.Action) (bool, watch.Interface, error) {
 		r := act.(k8stesting.WatchAction).GetWatchRestrictions()
@@ -338,14 +369,15 @@ func TestGuardWithBrokenStoreWatch(t *testing.T) {
 			return false, nil, nil
 		}
 		if broken.Load() {
-			return true, nil, forbidden
+			refused.Add(1)
+			return true, nil, watchErr
 		}
 		fw := watch.NewRaceFreeFake()
 		stops <- fw.Stop
 		return true, fw, nil
 	})
 	c.cs.PrependReactor("list", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
-		return broken.Load() && stateOnly(act.(k8stesting.ListAction).GetListRestrictions()), nil, forbidden
+		return listBroken.Load() && stateOnly(act.(k8stesting.ListAction).GetListRestrictions()), nil, watchErr
 	})
 	b := c.replica()
 	useFakeTimers(&env{g: b.Guard})
@@ -355,11 +387,22 @@ func TestGuardWithBrokenStoreWatch(t *testing.T) {
 	defer stopRun(t, cancel, done)
 	waitFor(t, "b verified", func() bool { return b.State().State == StateVerified })
 
-	a.probes(labelledAdmitted)
-	a.Evaluate(context.Background())
+	// The reflector lists once more and then only retries: a's fault comes
+	// after that.
 	broken.Store(true)
 	(<-stops)()
-	waitFor(t, "b to stop", func() bool { _, ok := b.Allows(); return !ok })
+	waitFor(t, "the watch to be refused", func() bool { return refused.Load() >= 1 })
+	listBroken.Store(true)
+	a.probes(labelledAdmitted)
+	a.Evaluate(context.Background())
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, ok := b.Allows(); !ok {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("b still delivers")
+		}
+	}
 	if st, _ := b.s.Stored(); len(st.Faults) != 0 {
 		t.Fatal("the cache saw the fault: this test proves nothing")
 	}

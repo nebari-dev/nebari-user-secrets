@@ -139,6 +139,8 @@ install_chart() {
   log "loading $IMG into $CLUSTER and installing the chart"
   kind load docker-image "$IMG" --name "$CLUSTER"
   kubectl create namespace "$SERVICE_NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # A precondition in cluster/REVIEW.md.
+  kubectl label namespace "$SERVICE_NS" --overwrite pod-security.kubernetes.io/enforce=restricted >/dev/null
   helm upgrade --install user-secrets "$ROOT/chart" --namespace "$SERVICE_NS" \
     -f "$FIXTURES/values.yaml" --set-string image="$IMG" --wait --timeout 5m
 }

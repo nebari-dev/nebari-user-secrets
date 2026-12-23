@@ -239,7 +239,7 @@ The cluster-scoped objects ship apart from the Helm chart, in `cluster/` with a 
 | Policy A + binding | Every pod create and update, every pod subresource write, every Binding, every ServiceAccount token request (`failurePolicy: Fail`) | Requests carrying or gaining user-secrets metadata; `user-secrets` tokens requested by anything but a kubelet; real pod creates by the service's account |
 | Policy B + binding | Labelled pod creates | Labelled pods from unregistered creators, namespaces or apps; all labelled pods while the ConfigMap is missing |
 | `MutatingWebhookConfiguration` `user-secrets-injector` (two entries) | Labelled pod creates only | Denies nothing itself. Labelled pods marked `strict` are refused while the service is unreachable (`failurePolicy: Fail`); other labelled pods start without secrets (`Ignore`) |
-| `ClusterRoleBinding` to `system:auth-delegator` | n/a | Lets the service create TokenReviews |
+| `ClusterRole` and `ClusterRoleBinding` `user-secrets-token-reviewer` | n/a | Lets the service create TokenReviews |
 | `ClusterRole` + binding, read-only | n/a | `get`, `list`, `watch` on the two policies and two bindings |
 
 Preconditions: Kubernetes 1.30 or later, the NodeRestriction admission plugin, and NIC's `nebari-ca-issuer` and `nebari-trust-bundle` (nebari-infrastructure-core#787). Rollout: bindings at `[Warn, Audit]` first to observe, then `[Deny]`; delivery starts for pods created after that.

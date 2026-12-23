@@ -9,6 +9,7 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, create, update, delete]
+  {{- if ne .Values.guard.mode "unverified" }}
   # The guard watches the creators ConfigMap and its own guard-state ConfigMap
   # (informers with metadata.name field selectors, authorized by name).
   - apiGroups: [""]
@@ -26,10 +27,12 @@ rules:
     resources: [configmaps]
     verbs: [create]
   # Dry-run probe pods only: policy A denies real pod creates by this
-  # ServiceAccount.
+  # ServiceAccount. Without the guard nothing needs this, and policy A may be
+  # missing.
   - apiGroups: [""]
     resources: [pods]
     verbs: [create]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

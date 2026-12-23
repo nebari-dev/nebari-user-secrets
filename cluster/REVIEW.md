@@ -4,7 +4,7 @@ This directory holds everything nebari-user-secrets needs at cluster scope. Unde
 
 ## Objects
 
-Everything below ships in this directory: both policies, both bindings (at `validationActions: [Deny]`), the `system:auth-delegator` binding and the guard-reader role and binding. The end-to-end harness applies it after the chart (`test/e2e/setup.sh`).
+Everything below ships in this directory: both policies, both bindings (at `validationActions: [Deny]`), the token-reviewer role and binding and the guard-reader role and binding. The end-to-end harness applies it after the chart (`test/e2e/setup.sh`).
 
 | Object | Evaluated on | Designed to deny only |
 |---|---|---|
@@ -15,7 +15,7 @@ The service also needs cluster-scoped RBAC, in [`rbac.yaml`](rbac.yaml). Both bi
 
 | Object | Does | Can affect |
 |---|---|---|
-| `ClusterRoleBinding` `user-secrets-auth-delegator` to `system:auth-delegator` | lets the service create TokenReviews | the service's ServiceAccount only |
+| `ClusterRole` and `ClusterRoleBinding` `user-secrets-token-reviewer` | lets the service create TokenReviews, nothing else | the service's ServiceAccount only |
 | `ClusterRole` and `ClusterRoleBinding` `user-secrets-guard-reader` | `get`, `list`, `watch` on the two policies and two bindings, by `resourceNames` | read-only, four named objects |
 
 The same goes for the injector, a `MutatingWebhookConfiguration` named `user-secrets-injector` that names the service's `Service`:
@@ -33,6 +33,7 @@ Unrelated pods, scheduler bindings, kubelet status updates and kubelet token min
 - Kubernetes 1.30 or later.
 - The NodeRestriction admission plugin, which keeps each kubelet to its own node's pods; the token rule relies on it.
 - NIC's cluster CA and trust bundle: the `ClusterIssuer` `nebari-ca-issuer` and the `nebari-trust-bundle` ConfigMap in every namespace ([nebari-dev/nebari-infrastructure-core#787](https://github.com/nebari-dev/nebari-infrastructure-core/pull/787)). The service's certificate comes from that issuer, so principals that can create cert-manager `Certificate` or `CertificateRequest` objects, and can also redirect traffic for the service's in-cluster name, could intercept resolve calls. Grant `Certificate` creation only to principals you would trust to serve any in-cluster Service name, as #787's internal-certificates guide advises.
+- Pod Security `restricted` enforced on the service namespace (label `pod-security.kubernetes.io/enforce: restricted`). The service's ServiceAccount may create pods there. Policy A limits it to dry-run, but only once this directory is applied; until then this label is what keeps a compromised service pod from starting a privileged one.
 - Only admins may write Secrets or ConfigMaps in the service namespace, apart from the service's own access to Secrets. `user-secrets-creators` is this policy's allowlist, and `user-secrets-config` names the server whose keys sign users' tokens.
 - Only admins, and the creators themselves, may obtain the credentials of a creator ServiceAccount (the JupyterHub hub and the dask-gateway controller). Whoever holds them can create a pod naming any user. The policies cannot tell such a request from the creator's own, so RBAC in the creator's namespace has to prevent it. Every one of these grants is enough:
   - `impersonate` on ServiceAccounts, or `create` on `serviceaccounts/token`;

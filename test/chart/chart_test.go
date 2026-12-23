@@ -444,6 +444,27 @@ func TestConfigMapLoads(t *testing.T) {
 	}
 }
 
+// TestUnverifiedRoleRules: without the guard there are no probes, and nothing
+// may limit this ServiceAccount to dry-run pod creates.
+func TestUnverifiedRoleRules(t *testing.T) {
+	out, err := helmTemplate(t, "guard.mode=unverified")
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, out)
+	}
+	for _, o := range parse(t, out) {
+		if o.Kind != "Role" || o.Metadata.Name != "user-secrets" {
+			continue
+		}
+		for _, r := range []string{"pods", "configmaps"} {
+			if strings.Contains(string(o.Raw), r) {
+				t.Errorf("the Role grants %s:\n%s", r, o.Raw)
+			}
+		}
+		return
+	}
+	t.Fatal("Role user-secrets not rendered")
+}
+
 // TestRoleRules: the namespaced Role grants the secrets store its verbs and
 // the guard exactly what it needs, ConfigMap reads and updates by name.
 func TestRoleRules(t *testing.T) {
