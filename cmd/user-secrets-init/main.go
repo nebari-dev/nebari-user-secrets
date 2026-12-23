@@ -40,8 +40,9 @@ func main() {
 
 // run dispatches on the name the binary runs under, then on the subcommand,
 // and returns the exit code: 0 on success (and on a delivery failure in soft
-// mode), 1 on a delivery failure in strict mode, 2 on misconfiguration (a
-// usage error or a malformed --url) in every mode. Under the
+// mode), 1 on a delivery failure in strict mode and, in every mode, when an
+// earlier delivery could not be removed, 2 on misconfiguration (a usage error
+// or a malformed --url) in every mode. Under the
 // name user-secrets-env it execs the wrapped command and returns only when
 // that fails (see runEnv).
 func run(argv []string, stderr io.Writer) int {
@@ -110,6 +111,7 @@ func runFetch(ctx context.Context, args []string, stderr io.Writer) int {
 
 	var status string
 	ok := false
+	var recordErr error
 	client, err := initfiles.NewHTTPResolveClient(f.url, f.ca)
 	switch {
 	case errors.Is(err, initfiles.ErrCAMissing):
@@ -117,12 +119,13 @@ func runFetch(ctx context.Context, args []string, stderr io.Writer) int {
 	case err != nil:
 		status = initfiles.FailureStatus("bad_config", err.Error())
 	default:
-		status, ok = initfiles.Fetch(ctx, client, f.token, w, budget)
+		status, ok, recordErr = initfiles.Fetch(ctx, client, f.token, w, budget)
 	}
 	if err != nil {
-		if ferr := w.Fail(status); ferr != nil {
-			_, _ = fmt.Fprintf(stderr, "user-secrets-init: record failure: %v\n", ferr)
-		}
+		recordErr = w.Fail(status)
+	}
+	if recordErr != nil {
+		_, _ = fmt.Fprintf(stderr, "user-secrets-init: record failure: %v\n", recordErr)
 	}
 	_, _ = fmt.Fprintf(stderr, "user-secrets-init: %s\n", status)
 	// A malformed --url is misconfiguration, which fails loud in every mode
@@ -135,6 +138,10 @@ func runFetch(ctx context.Context, args []string, stderr io.Writer) int {
 	if err := installWrapper(selfExe, f.binDir); err != nil {
 		_, _ = fmt.Fprintf(stderr, "user-secrets-init: install %s: %v\n", wrapperName, err)
 		ok = false
+	}
+	// The workload must never start on an earlier delivery.
+	if errors.Is(recordErr, initfiles.ErrNotCleared) {
+		return 1
 	}
 	if !ok && f.mode == "strict" {
 		return 1

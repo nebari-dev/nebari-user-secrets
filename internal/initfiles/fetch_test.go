@@ -16,8 +16,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -165,6 +168,14 @@ func TestFetch(t *testing.T) {
 			wantStatus: "error invalid_response secret 1: invalid delivered name", wantCalls: 1,
 		},
 		{
+			name: "200 with a repeated name delivers nothing",
+			results: []result{{secrets: []model.ResolvedSecret{
+				{Env: "NEBARI_SECRET_A", Value: []byte("a")}, {Env: "NEBARI_SECRET_A", Value: []byte("SENTINEL")},
+			}}},
+			existing:   []string{"NEBARI_SECRET_OLD"},
+			wantStatus: "error invalid_response secret 1: repeated name", wantCalls: 1,
+		},
+		{
 			name:       "200 with bad base64 delivers nothing",
 			results:    []result{{err: fmt.Errorf("%w: secret 0 value is not base64", errInvalidResponse)}},
 			existing:   []string{"NEBARI_SECRET_OLD"},
@@ -220,7 +231,7 @@ func TestFetch(t *testing.T) {
 			}
 			c := &scriptClient{results: tt.results}
 			clk := &fakeClock{now: time.Unix(1000, 0)}
-			status, ok := fetch(context.Background(), c, tokenPath, NewFileWriter(dir), 30*time.Second, clk, defaultRetry)
+			status, ok, err := fetch(context.Background(), c, tokenPath, NewFileWriter(dir), 30*time.Second, clk, defaultRetry)
 
 			if tt.wantPrefix {
 				if !strings.HasPrefix(status, tt.wantStatus) {
@@ -245,6 +256,9 @@ func TestFetch(t *testing.T) {
 			}
 			if strings.Contains(status, "SENTINEL") {
 				t.Fatalf("status leaks a token or value: %q", status)
+			}
+			if err != nil {
+				t.Fatalf("err = %v, want nil: every file was removed", err)
 			}
 			gotStatus, err := os.ReadFile(filepath.Join(dir, ".status"))
 			if err != nil {
@@ -281,10 +295,10 @@ func TestFetchReadsTokenEachAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &rotatingClient{tokenPath: tokenPath}
-	status, ok := fetch(context.Background(), c, tokenPath, NewFileWriter(t.TempDir()), 30*time.Second,
+	status, ok, err := fetch(context.Background(), c, tokenPath, NewFileWriter(t.TempDir()), 30*time.Second,
 		&fakeClock{now: time.Unix(0, 0)}, defaultRetry)
-	if !ok || status != "ok 0" {
-		t.Fatalf("status = %q ok = %v", status, ok)
+	if !ok || err != nil || status != "ok 0" {
+		t.Fatalf("status = %q ok = %v err = %v", status, ok, err)
 	}
 	if fmt.Sprint(c.tokens) != "[first second]" {
 		t.Fatalf("tokens = %v, want [first second]", c.tokens)
@@ -316,9 +330,9 @@ func TestFetchCancelledContextStopsRetrying(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	c := &scriptClient{results: []result{{err: errRefused}}}
-	status, ok := Fetch(ctx, c, tokenPath, NewFileWriter(t.TempDir()), 30*time.Second)
-	if ok || !strings.HasPrefix(status, "error unreachable ") {
-		t.Fatalf("status = %q ok = %v", status, ok)
+	status, ok, err := Fetch(ctx, c, tokenPath, NewFileWriter(t.TempDir()), 30*time.Second)
+	if ok || err != nil || !strings.HasPrefix(status, "error unreachable ") {
+		t.Fatalf("status = %q ok = %v err = %v", status, ok, err)
 	}
 	if c.calls != 1 {
 		t.Fatalf("calls = %d, want 1", c.calls)
@@ -349,14 +363,139 @@ func TestFetchStatusWriteFailure(t *testing.T) {
 			dir := tt.setup(t)
 			c := &scriptClient{results: []result{{secrets: []model.ResolvedSecret{
 				{Env: "NEBARI_SECRET_A", Value: []byte("a")}}}}}
-			status, ok := Fetch(context.Background(), c, tokenPath, NewFileWriter(dir), time.Second)
-			if ok || !strings.HasPrefix(status, "error write_failed ") {
-				t.Fatalf("status = %q ok = %v", status, ok)
+			status, ok, err := Fetch(context.Background(), c, tokenPath, NewFileWriter(dir), time.Second)
+			if ok || !errors.Is(err, ErrNotCleared) || !strings.HasPrefix(status, "error write_failed ") {
+				t.Fatalf("status = %q ok = %v err = %v", status, ok, err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "NEBARI_SECRET_A")); err == nil {
 				t.Fatal("secret file left behind after a failed status write")
 			}
 		})
+	}
+}
+
+// TestFetchWriteFailures fails one step of the delivery: whatever fails, the
+// result is a failure, no secret file is left, and .status never says ok.
+func TestFetchWriteFailures(t *testing.T) {
+	failRename := func(names ...string) func(w *FileWriter) {
+		return func(w *FileWriter) {
+			w.rename = func(o, n string) error {
+				if slices.Contains(names, filepath.Base(n)) {
+					return errors.New("no space left on device")
+				}
+				return os.Rename(o, n)
+			}
+		}
+	}
+	tests := []struct {
+		name       string
+		breakIt    func(w *FileWriter)
+		wantStatus string // .status content prefix; "" means none
+	}{
+		{name: "second secret not written", breakIt: failRename("NEBARI_SECRET_B"),
+			wantStatus: "error write_failed "},
+		{name: "status not written", breakIt: failRename(statusFile)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokenPath := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenPath, []byte("t"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			for n, v := range map[string]string{".status": "ok 1", "NEBARI_SECRET_OLD": "old"} {
+				if err := os.WriteFile(filepath.Join(dir, n), []byte(v), 0o440); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := NewFileWriter(dir)
+			tt.breakIt(w)
+			c := &scriptClient{results: []result{{secrets: []model.ResolvedSecret{
+				{Env: "NEBARI_SECRET_A", Value: []byte("a")}, {Env: "NEBARI_SECRET_B", Value: []byte("b")}}}}}
+			status, ok, err := Fetch(context.Background(), c, tokenPath, w, time.Second)
+			if ok || err != nil || !strings.HasPrefix(status, "error write_failed ") {
+				t.Fatalf("status = %q ok = %v err = %v", status, ok, err)
+			}
+			got, _ := os.ReadFile(filepath.Join(dir, ".status"))
+			if (tt.wantStatus == "") != (len(got) == 0) || !strings.HasPrefix(string(got), tt.wantStatus) {
+				t.Fatalf(".status = %q, want prefix %q", got, tt.wantStatus)
+			}
+			assertSecretFiles(t, dir, nil)
+		})
+	}
+}
+
+// TestFetchEarlierDeliveryNotRemoved uses a non-empty directory with a secret
+// file's name, which cannot be removed: nothing is resolved and the error says
+// an earlier delivery may be left.
+func TestFetchEarlierDeliveryNotRemoved(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "NEBARI_SECRET_OLD", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".status"), []byte("ok 1"), 0o440); err != nil {
+		t.Fatal(err)
+	}
+	c := &scriptClient{results: []result{{secrets: []model.ResolvedSecret{}}}}
+	status, ok, err := Fetch(context.Background(), c, "unused", NewFileWriter(dir), time.Second)
+	if ok || !errors.Is(err, ErrNotCleared) || c.calls != 0 {
+		t.Fatalf("ok = %v err = %v calls = %d, want ErrNotCleared before any call", ok, err, c.calls)
+	}
+	got, readErr := os.ReadFile(filepath.Join(dir, ".status"))
+	if readErr != nil || string(got) != status || !strings.HasPrefix(status, "error write_failed ") {
+		t.Fatalf(".status = %q (%v), returned %q", got, readErr, status)
+	}
+}
+
+// TestFetchRetriesCutOffResponse cuts the first answer short: it is retried,
+// not treated as final.
+func TestFetchRetriesCutOffResponse(t *testing.T) {
+	const body = `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":"YQ=="}]}`
+	var calls atomic.Int32
+	url, ca := tlsServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write([]byte(body[:20]))
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	})
+	c, err := NewHTTPResolveClient(url, ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, ok, err := fetch(context.Background(), c, tokenPath, NewFileWriter(t.TempDir()), 10*time.Second,
+		realClock{}, retryPolicy{first: time.Millisecond, max: time.Millisecond})
+	if !ok || err != nil || status != "ok 1" || calls.Load() != 2 {
+		t.Fatalf("status = %q ok = %v err = %v calls = %d", status, ok, err, calls.Load())
+	}
+}
+
+// TestFetchFailedDeliveryNotRemoved writes one secret, then fails with a file
+// that cannot be removed: the error says secrets may be left.
+func TestFetchFailedDeliveryNotRemoved(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("t"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	w := NewFileWriter(dir)
+	w.rename = func(o, n string) error {
+		if filepath.Base(n) != "NEBARI_SECRET_B" {
+			return os.Rename(o, n)
+		}
+		// A non-empty directory cannot be removed as a file.
+		return errors.Join(errors.New("rename failed"), os.MkdirAll(filepath.Join(n, "x"), 0o700))
+	}
+	c := &scriptClient{results: []result{{secrets: []model.ResolvedSecret{
+		{Env: "NEBARI_SECRET_A", Value: []byte("a")}, {Env: "NEBARI_SECRET_B", Value: []byte("b")}}}}}
+	status, ok, err := Fetch(context.Background(), c, tokenPath, w, time.Second)
+	if ok || !errors.Is(err, ErrNotCleared) || !strings.HasPrefix(status, "error write_failed ") {
+		t.Fatalf("status = %q ok = %v err = %v, want ErrNotCleared", status, ok, err)
 	}
 }
 
@@ -425,6 +564,10 @@ func TestHTTPResolveClient(t *testing.T) {
 		{name: "200 missing array", status: 200, body: `{}`, wantErr: errBadResponse},
 		{name: "200 not json", status: 200, body: `nope`, wantErr: errBadResponse},
 		{name: "200 bad base64", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":"!!"}]}`,
+			wantErr: errInvalidResponse},
+		{name: "200 absent value", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A"}]}`,
+			wantErr: errInvalidResponse},
+		{name: "200 null value", status: 200, body: `{"secrets":[{"env":"NEBARI_SECRET_A","value_b64":null}]}`,
 			wantErr: errInvalidResponse},
 		{name: "403 code", status: 403, body: `{"error":"pod_predates_guard"}`,
 			wantAPI: &APIError{Status: 403, Code: "pod_predates_guard"}},
@@ -628,10 +771,10 @@ func TestFetchBudgetKeepsServerCodeRealClock(t *testing.T) {
 			if err := os.WriteFile(tokenPath, []byte("t"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			status, ok := fetch(context.Background(), ctxClient{delay: tt.delay}, tokenPath,
+			status, ok, err := fetch(context.Background(), ctxClient{delay: tt.delay}, tokenPath,
 				NewFileWriter(t.TempDir()), tt.budget, realClock{}, tt.retry)
-			if ok || !strings.HasPrefix(status, "error guard_not_verified http 503 after ") {
-				t.Fatalf("status = %q ok = %v", status, ok)
+			if ok || err != nil || !strings.HasPrefix(status, "error guard_not_verified http 503 after ") {
+				t.Fatalf("status = %q ok = %v err = %v", status, ok, err)
 			}
 		})
 	}
@@ -661,8 +804,10 @@ func TestFetchSpanRecordsOutcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := len(rec.Ended())
-			Fetch(context.Background(), &scriptClient{results: tt.results}, tokenPath, NewFileWriter(t.TempDir()),
-				time.Second)
+			if _, _, err := Fetch(context.Background(), &scriptClient{results: tt.results}, tokenPath,
+				NewFileWriter(t.TempDir()), time.Second); err != nil {
+				t.Fatal(err)
+			}
 			spans := rec.Ended()[before:]
 			if len(spans) != 1 || spans[0].Name() != "initfiles.Fetch" {
 				t.Fatalf("spans = %v", spans)

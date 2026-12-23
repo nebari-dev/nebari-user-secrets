@@ -106,8 +106,8 @@ func NewHTTPResolveClient(rawURL, caFile string) (*HTTPResolveClient, error) {
 
 type resolveBody struct {
 	Secrets *[]struct {
-		Env      string `json:"env"`
-		ValueB64 string `json:"value_b64"`
+		Env      string  `json:"env"`
+		ValueB64 *string `json:"value_b64"`
 	} `json:"secrets"`
 }
 
@@ -149,7 +149,10 @@ func (c *HTTPResolveClient) resolve(ctx context.Context, token string) ([]model.
 	}
 	out := make([]model.ResolvedSecret, 0, len(*rb.Secrets))
 	for i, s := range *rb.Secrets {
-		v, err := base64.StdEncoding.DecodeString(s.ValueB64)
+		if s.ValueB64 == nil {
+			return nil, fmt.Errorf("%w: secret %d has no value", errInvalidResponse, i)
+		}
+		v, err := base64.StdEncoding.DecodeString(*s.ValueB64)
 		if err != nil {
 			return nil, fmt.Errorf("%w: secret %d value is not base64", errInvalidResponse, i)
 		}

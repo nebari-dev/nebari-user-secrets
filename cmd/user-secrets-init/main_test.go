@@ -53,6 +53,7 @@ func TestInitMain(t *testing.T) {
 		badURL     bool     // --url is not https://<host> (misconfiguration)
 		noBinDir   bool     // --bin-dir does not exist, so the wrapper copy fails
 		oldSecret  bool     // dir holds NEBARI_SECRET_OLD from an earlier run
+		stuckOld   bool     // dir holds a NEBARI_SECRET_OLD that cannot be removed
 		args       []string // replaces the fetch arguments when set
 		wantCode   int
 		wantStatus string // prefix of .status; "" means no .status
@@ -81,6 +82,10 @@ func TestInitMain(t *testing.T) {
 			oldSecret: true, wantCode: 0, wantStatus: "error ca_missing ", wantBin: true},
 		{name: "strict CA missing clears old secrets", status: 200, body: okBody, mode: "strict", noCA: true,
 			oldSecret: true, wantCode: 1, wantStatus: "error ca_missing ", wantBin: true},
+		{name: "soft earlier secret not removed exits 1", status: 200, body: okBody, mode: "soft", stuckOld: true,
+			wantCode: 1, wantStatus: "error write_failed ", wantBin: true},
+		{name: "soft CA missing, earlier secret not removed exits 1", status: 200, body: okBody, mode: "soft",
+			noCA: true, stuckOld: true, wantCode: 1, wantStatus: "error ca_missing ", wantBin: true},
 		{name: "soft malformed url exits 2", status: 200, body: okBody, mode: "soft", badURL: true,
 			oldSecret: true, wantCode: 2, wantStatus: "error bad_config "},
 		{name: "strict malformed url exits 2", status: 200, body: okBody, mode: "strict", badURL: true,
@@ -105,6 +110,12 @@ func TestInitMain(t *testing.T) {
 			dir, binDir := t.TempDir(), t.TempDir()
 			if tt.oldSecret {
 				if err := os.WriteFile(filepath.Join(dir, "NEBARI_SECRET_OLD"), []byte("old"), 0o440); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.stuckOld {
+				// A non-empty directory cannot be removed as a file.
+				if err := os.MkdirAll(filepath.Join(dir, "NEBARI_SECRET_OLD", "x"), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}

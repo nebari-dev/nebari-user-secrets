@@ -26,6 +26,11 @@ const (
 	maxStatus = 200
 )
 
+// ErrNotCleared means secret files or .status in the delivery directory could
+// not be removed, so an earlier delivery may still be there. The workload must
+// not start on it, whatever the failure mode.
+var ErrNotCleared = errors.New("secret files not removed")
+
 // ResolveClient calls the resolve API with a projected ServiceAccount token.
 type ResolveClient interface {
 	Resolve(ctx context.Context, token string) ([]model.ResolvedSecret, error)
@@ -60,25 +65,30 @@ var defaultRetry = retryPolicy{first: firstBackoff, max: maxBackoff}
 // Fetch resolves the pod's secrets and delivers them through w, then writes
 // .status and returns its text: "ok <count>" or "error <code> <detail>".
 //
+// It first removes any earlier delivery and its .status, so nothing older than
+// this call is left however it ends. When that fails, or a failed delivery
+// cannot be removed, the returned error wraps ErrNotCleared; it is nil after
+// every other failure, which only the status reports.
+//
 // It reads the token from tokenPath on every attempt (kubelet rotates it).
 // A 503 or a network error is retried with exponential backoff (500 ms,
 // doubling, capped at 5 s) while the next attempt can still start within
-// budget; any other answer is final. When retries run out the status keeps
-// the last answer the server gave, if any.
+// budget; any other answer is final. When retries run out the status reports
+// the last attempt that the budget itself did not cut short.
 //
 // Delivery is all or nothing: every failure, including a 200 with an entry
 // that is not valid, goes through w.Fail, so a rerun never leaves old values.
 // No status, error or span attribute carries a token or a value.
-func Fetch(ctx context.Context, c ResolveClient, tokenPath string, w *FileWriter, budget time.Duration) (string, bool) {
+func Fetch(ctx context.Context, c ResolveClient, tokenPath string, w *FileWriter, budget time.Duration) (string, bool, error) {
 	ctx, span := otel.Tracer("nebari-user-secrets").Start(ctx, "initfiles.Fetch")
 	defer span.End()
-	status, ok := fetch(ctx, c, tokenPath, w, budget, realClock{}, defaultRetry)
+	status, ok, err := fetch(ctx, c, tokenPath, w, budget, realClock{}, defaultRetry)
 	code := statusCode(status)
 	span.SetAttributes(attribute.String("initfiles.status_code", code))
 	if !ok {
 		span.SetStatus(codes.Error, code)
 	}
-	return status, ok
+	return status, ok, err
 }
 
 // statusCode is "ok" or the <code> of an "error <code> <detail>" status.
@@ -91,27 +101,32 @@ func statusCode(status string) string {
 }
 
 func fetch(ctx context.Context, c ResolveClient, tokenPath string, w *FileWriter, budget time.Duration,
-	clk clock, rp retryPolicy) (string, bool) {
+	clk clock, rp retryPolicy) (string, bool, error) {
+	if err := w.clear(); err != nil {
+		status := failure("write_failed", oneLine(err.Error()))
+		return status, false, w.Fail(status)
+	}
 	status, ok := resolveAndWrite(ctx, c, tokenPath, w, budget, clk, rp)
 	if ok {
 		err := w.WriteStatus(status)
 		if err == nil {
-			return status, true
+			return status, true, nil
 		}
 		// Without a status the delivery counts as failed.
 		status = failure("write_failed", "status: "+oneLine(err.Error()))
 	}
-	if err := w.Fail(status); err != nil {
-		return failure("write_failed", oneLine(err.Error())), false
+	err := w.Fail(status)
+	if err != nil {
+		status = failure("write_failed", oneLine(err.Error()))
 	}
-	return status, false
+	if !errors.Is(err, ErrNotCleared) {
+		err = nil
+	}
+	return status, false, err
 }
 
 // lastAnswer is the most recent transient failure, kept for the final status.
-type lastAnswer struct {
-	code, detail string
-	fromServer   bool
-}
+type lastAnswer struct{ code, detail string }
 
 func resolveAndWrite(ctx context.Context, c ResolveClient, tokenPath string, w *FileWriter, budget time.Duration,
 	clk clock, rp retryPolicy) (string, bool) {
@@ -133,11 +148,10 @@ func resolveAndWrite(ctx context.Context, c ResolveClient, tokenPath string, w *
 		if !transient {
 			return failure(code, detail), false
 		}
-		// A failure caused by the spent budget must not hide what the
-		// server said on an earlier attempt.
-		if ctx.Err() == nil || !last.fromServer {
-			var apiErr *APIError
-			last = lastAnswer{code: code, detail: detail, fromServer: errors.As(err, &apiErr)}
+		// A failure caused by the spent budget must not hide why the earlier
+		// attempts failed.
+		if ctx.Err() == nil || last.code == "" {
+			last = lastAnswer{code: code, detail: detail}
 		}
 		// Start another attempt only if it can begin before the budget ends.
 		if ctx.Err() != nil || !clk.Now().Add(backoff).Before(deadline) || clk.Sleep(ctx, backoff) != nil {
@@ -148,12 +162,18 @@ func resolveAndWrite(ctx context.Context, c ResolveClient, tokenPath string, w *
 }
 
 // deliver writes a 200's secrets. An entry with a name outside the delivered
-// name rule fails the whole delivery before anything is written.
+// name rule, or a name that repeats, fails the whole delivery before anything
+// is written.
 func deliver(w *FileWriter, secrets []model.ResolvedSecret) (string, bool) {
+	seen := make(map[string]bool, len(secrets))
 	for i, s := range secrets {
 		if !model.ValidDeliveredName(s.Env) {
 			return failure("invalid_response", fmt.Sprintf("secret %d: invalid delivered name", i)), false
 		}
+		if seen[s.Env] {
+			return failure("invalid_response", fmt.Sprintf("secret %d: repeated name", i)), false
+		}
+		seen[s.Env] = true
 	}
 	if err := w.WriteAll(secrets); err != nil {
 		return failure("write_failed", oneLine(err.Error())), false
@@ -161,34 +181,40 @@ func deliver(w *FileWriter, secrets []model.ResolvedSecret) (string, bool) {
 	return fmt.Sprintf("ok %d", len(secrets)), true
 }
 
-// Fail records a failed delivery: it removes every NEBARI_SECRET_* file and
-// every leftover .tmp-* file (a write killed before its rename) in the
-// directory, so no earlier value survives, then writes status to .status. The
-// status is written even when a removal fails. It returns the first error.
+// Fail records a failed delivery: it removes every earlier file (see clear), so
+// no earlier value or status survives, then writes status to .status. The
+// status is written even when a removal fails. The error wraps ErrNotCleared
+// when a removal failed; otherwise it is the status write's.
 func (w *FileWriter) Fail(status string) error {
-	clearErr := w.clearSecrets()
+	clearErr := w.clear()
 	statusErr := w.WriteStatus(status)
 	if clearErr != nil {
-		return fmt.Errorf("secret files not removed: %w", clearErr)
+		return clearErr
 	}
 	return statusErr
 }
 
-func (w *FileWriter) clearSecrets() error {
+// clear removes .status, every NEBARI_SECRET_* file and every leftover .tmp-*
+// file (a write killed before its rename). Its error wraps ErrNotCleared.
+func (w *FileWriter) clear() error {
 	entries, err := os.ReadDir(w.dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotCleared, err)
 	}
 	var errs []error
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), namePrefix) && !strings.HasPrefix(e.Name(), tempPrefix) {
+		n := e.Name()
+		if n != statusFile && !strings.HasPrefix(n, namePrefix) && !strings.HasPrefix(n, tempPrefix) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(w.dir, e.Name())); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(w.dir, n)); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 {
+		return fmt.Errorf("%w: %w", ErrNotCleared, errors.Join(errs...))
+	}
+	return nil
 }
 
 // readToken returns the trimmed token, or a status code and an error that

@@ -102,6 +102,20 @@ func TestExecWithEnv(t *testing.T) {
 			wantLines:  1,
 		},
 		{
+			name:       "an empty status prints one warning",
+			files:      map[string]string{".status": ""},
+			argv:       []string{"--", "sh"},
+			wantStderr: []string{"warning", ".status is empty"},
+			wantLines:  1,
+		},
+		{
+			name:       "a status that is neither ok nor error prints one warning",
+			files:      map[string]string{".status": "okay"},
+			argv:       []string{"--", "sh"},
+			wantStderr: []string{"warning", "okay"},
+			wantLines:  1,
+		},
+		{
 			name:       "a missing directory prints one warning and still execs",
 			noDir:      true,
 			environ:    []string{"HOME=/home/u"},

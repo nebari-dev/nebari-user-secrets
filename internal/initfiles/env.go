@@ -31,8 +31,8 @@ var execve = syscall.Exec
 // Only names matching the delivered name rule are exported. A variable that
 // is already set in environ, even to an empty value, is never replaced. A
 // value containing a NUL byte cannot be an environment variable: it is skipped
-// and its name written to stderr. When .status reports an error, or is
-// missing, one warning line goes to stderr and the command still runs. No
+// and its name written to stderr. When .status does not report success,
+// or is missing, one warning line goes to stderr and the command still runs. No
 // message carries a value.
 //
 // It returns an error wrapping ErrUsage when argv is not "-- <cmd> [args]",
@@ -58,7 +58,7 @@ func ExecWithEnv(dir string, argv []string, environ []string, stderr io.Writer) 
 }
 
 // warnStatus writes one warning line when .status is missing, unreadable or
-// reports an error.
+// does not start with "ok ".
 func warnStatus(dir string, stderr io.Writer) {
 	b, err := os.ReadFile(filepath.Join(dir, statusFile))
 	switch {
@@ -67,8 +67,11 @@ func warnStatus(dir string, stderr io.Writer) {
 	case err != nil:
 		_, _ = fmt.Fprintf(stderr, "%s: warning: secrets not delivered: %s unreadable (%v)\n",
 			envName, statusFile, errors.Unwrap(err))
-	case strings.HasPrefix(string(b), "error"):
+	case !strings.HasPrefix(string(b), "ok "):
 		line, _, _ := strings.Cut(string(b), "\n")
+		if line == "" {
+			line = statusFile + " is empty"
+		}
 		_, _ = fmt.Fprintf(stderr, "%s: warning: secrets not delivered: %s\n", envName, oneLine(line))
 	}
 }

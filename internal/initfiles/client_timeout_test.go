@@ -91,10 +91,10 @@ func TestFetchRetriesStalledHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	status, ok := Fetch(context.Background(), c, tokenPath, NewFileWriter(t.TempDir()), 8*time.Second)
+	status, ok, err := Fetch(context.Background(), c, tokenPath, NewFileWriter(t.TempDir()), 8*time.Second)
 	elapsed := time.Since(start)
 	m := regexp.MustCompile(`^error unreachable .* after (\d+) attempts$`).FindStringSubmatch(status)
-	if ok || m == nil {
+	if ok || err != nil || m == nil {
 		t.Fatalf("status = %q ok = %v, want error unreachable ... after N attempts", status, ok)
 	}
 	if n, _ := strconv.Atoi(m[1]); n < 2 {
