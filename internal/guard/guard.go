@@ -31,7 +31,7 @@ const (
 	// SettleMax is the longest a stream of watch events, each restarting the
 	// settle delay, can put off an evaluation: a stored fault must be refreshed
 	// within FaultTTL. An evaluation this starts may meet the previous
-	// enforcement; the one after the settle delay still follows, and
+	// enforcement; another follows once the events pause, or at the next cap, and
 	// VerifiedSinceMargin covers the pods admitted in between.
 	SettleMax = 10 * time.Second
 	// RetryInitial and RetryMax bound the backoff on which Run re-evaluates

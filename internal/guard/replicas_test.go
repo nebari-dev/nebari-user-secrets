@@ -461,7 +461,12 @@ func TestPassingProbesWithdrawFault(t *testing.T) {
 		name string
 		arm  func(c *fakeAPI, a *replica)
 	}{
-		{"stale cache", func(_ *fakeAPI, a *replica) { a.Guard.w = staleWatcher{a.Guard.w} }},
+		{"stale cache", func(_ *fakeAPI, a *replica) { a.Guard.w = staleWatcher{a.Guard.w, nil} }},
+		{"objects changed meanwhile", func(_ *fakeAPI, a *replica) {
+			cm := creatorsCM()
+			cm.ResourceVersion = "older"
+			a.Guard.w = staleWatcher{a.Guard.w, cm}
+		}},
 		{"server time unavailable", func(c *fakeAPI, _ *replica) { c.serverNow.Store(time.Time{}.Unix()) }},
 	}
 	for _, tc := range tests {
@@ -484,10 +489,28 @@ func TestPassingProbesWithdrawFault(t *testing.T) {
 	}
 }
 
-// staleWatcher's cache still lacks the creators ConfigMap.
-type staleWatcher struct{ AdmissionWatcher }
+// staleWatcher's cache has another creators ConfigMap than the API server.
+type staleWatcher struct {
+	AdmissionWatcher
+	cm *corev1.ConfigMap
+}
 
-func (staleWatcher) Creators() (*corev1.ConfigMap, bool) { return nil, false }
+func (w staleWatcher) Creators() (*corev1.ConfigMap, bool) { return w.cm, w.cm != nil }
+
+// A comparison failure says nothing about the probes: the fault stays.
+func TestComparisonFailureKeepsFault(t *testing.T) {
+	c := newFakeAPI(t)
+	a := c.replica()
+	a.probes(labelledAdmitted)
+	a.want(t, "a sees the fault", StateConfirmedBad, false)
+	a.probes(probesPass)
+	a.wantCM = map[string]string{"other.creator": "namespaces=x;apps=y"}
+	a.want(t, "the comparison fails", StateConfirmedBad, false)
+	st, _, err := c.replica().s.Load(context.Background())
+	if err != nil || len(st.Faults) != 1 {
+		t.Fatalf("faults = %v (%v), want one", st.Faults, err)
+	}
+}
 
 // The probe is inconclusive and the cache does not show another replica's
 // fault yet: there must be no grace period.
