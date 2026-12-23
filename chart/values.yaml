@@ -64,9 +64,16 @@ telemetry:
   exporter: none
   endpoint: ""
 
+# GOMEMLIMIT of the service: Go collects garbage harder as it gets near this. Keep
+# it below resources.limits.memory, with room for the kernel's network buffers,
+# which count towards that limit. Empty sets none.
+goMemLimit: 400MiB
+
+# 200 pods that each request a full record and do not read it took about 225 MB,
+# plus those buffers.
 resources:
   requests:
     cpu: 50m
     memory: 64Mi
   limits:
-    memory: 256Mi
+    memory: 512Mi

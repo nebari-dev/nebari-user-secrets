@@ -57,6 +57,8 @@ type handler struct {
 	// memory with copies of their own record. turnWait is how long another waits.
 	turns    *turns
 	turnWait time.Duration
+	pace     *pace
+	refused  *refusals
 }
 
 const (
@@ -68,7 +70,8 @@ const (
 // NewManagementHandler returns the management API. Every route acts only on
 // the principal the token verifies to; cookies are never read.
 func NewManagementHandler(v Verifier, s Secrets, apps AppLister, g GuardStatus, log *slog.Logger) http.Handler {
-	h := &handler{v: v, s: s, apps: apps, g: g, log: log, turns: newTurns(), turnWait: turnWait}
+	h := &handler{v: v, s: s, apps: apps, g: g, log: log, turns: newTurns(), turnWait: turnWait,
+		pace: newPace(), refused: &refusals{now: time.Now}}
 	mux := http.NewServeMux()
 	route := func(pattern, name string, fn func(http.ResponseWriter, *http.Request, model.Principal)) {
 		mux.Handle(pattern, h.instrument(pattern, name, h.authenticated(fn)))
@@ -103,6 +106,7 @@ type statusRecorder struct {
 	status int
 	wrote  bool
 	code   string // error code of the response, if any
+	paced  bool   // the caller's own pace bounds the request lines
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
@@ -120,12 +124,12 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 }
 
 func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.Handler {
-	return instrument(h.log, "httpapi.management.", pattern, name, next)
+	return instrument(h.log, h.refused, "httpapi.management.", pattern, name, next)
 }
 
 // instrument starts the span and writes one log line per request: method,
 // route pattern, status and duration, never the token, body or value.
-func instrument(log *slog.Logger, spanPrefix, pattern, name string, next http.HandlerFunc) http.Handler {
+func instrument(log *slog.Logger, refused *refusals, spanPrefix, pattern, name string, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		method := knownMethod(r.Method)
@@ -162,6 +166,15 @@ func instrument(log *slog.Logger, spanPrefix, pattern, name string, next http.Ha
 		}
 		if rec.code != "" {
 			attrs = append(attrs, slog.String("code", rec.code))
+		}
+		if refused != nil && !rec.paced {
+			dropped, ok := refused.allow()
+			if !ok {
+				return
+			}
+			if dropped > 0 {
+				attrs = append(attrs, slog.Int("dropped_before", dropped))
+			}
 		}
 		log.LogAttrs(ctx, slog.LevelInfo, "request", attrs...)
 	})
@@ -208,6 +221,10 @@ func (h *handler) authenticated(fn func(http.ResponseWriter, *http.Request, mode
 			return
 		}
 		defer done()
+		h.pace.wait(p.Sub)
+		if rec, ok := w.(*statusRecorder); ok {
+			rec.paced = true
+		}
 		fn(w, r, p)
 	}
 }

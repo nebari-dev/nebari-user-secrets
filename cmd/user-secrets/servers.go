@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/netutil"
 
@@ -42,6 +43,7 @@ func newAPIServers(v httpapi.Verifier, b backends, reg *registry.Registry, g *gu
 	}
 	// A pod asks once, so an idle connection only takes up a place.
 	s.resolve.SetKeepAlivesEnabled(false)
+	s.resolve.MaxHeaderBytes = 8 << 10 // a pod's token takes about 1 KiB
 	s.open = func() {
 		manageGate.set(manage)
 		resolveGate.set(resolve)
@@ -50,13 +52,19 @@ func newAPIServers(v httpapi.Verifier, b backends, reg *registry.Registry, g *gu
 	return s
 }
 
-// serve serves both on their listeners and sends each one's result to errc. One
-// source address holds at most httpapi.MaxPerSource connections on resolve, and
-// all of them at most maxResolveConns.
+// serve serves both on their listeners and sends each one's result to errc.
 func (s *apiServers) serve(management, resolve net.Listener, errc chan<- error) {
-	limited := netutil.LimitListener(newPerSourceListener(resolve, httpapi.MaxPerSource, s.log), maxResolveConns)
+	limited := limitResolve(resolve, drainTimeout, s.log)
 	go func() { errc <- s.management.ServeTLS(management, "", "") }()
 	go func() { errc <- s.resolve.ServeTLS(limited, "", "") }()
+}
+
+// limitResolve limits ln to httpapi.MaxPerSource connections per source address and
+// maxResolveConns in all, each counted until its client has taken all data or drain
+// has passed.
+func limitResolve(ln net.Listener, drain time.Duration, log *slog.Logger) net.Listener {
+	all := netutil.LimitListener(drainListener{ln, drain}, maxResolveConns)
+	return newPerSourceListener(all, httpapi.MaxPerSource, log)
 }
 
 // shutdownAll shuts the servers down at the same time, so that none keeps

@@ -201,6 +201,12 @@ func TestResolveServerLimits(t *testing.T) {
 	if e.logged.String() == "" || strings.Contains(e.logged.String(), "XX") {
 		t.Fatalf("the log holds a client's own method, or nothing: %.300s", e.logged.String())
 	}
+	big := tls.Client(e.dial(t, "127.0.0.7"), testTLS())
+	_ = big.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = fmt.Fprintf(big, "GET / HTTP/1.1\r\nHost: x\r\nX-A: %s\r\n\r\n", strings.Repeat("a", 13000))
+	if line, _ := io.ReadAll(big); !strings.HasPrefix(string(line), "HTTP/1.1 431 ") {
+		t.Fatalf("13 KB of headers got %.60q, want 431", line)
+	}
 	start := time.Now()
 	for range 25 {
 		e.call(t, http.MethodPost, e.resolveLn, resolvePath)

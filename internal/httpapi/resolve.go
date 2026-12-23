@@ -71,12 +71,12 @@ func newResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.A
 	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout}
 	mux := http.NewServeMux()
 	const path = "/api/v1/resolve"
-	mux.Handle("POST "+path, instrument(log, "httpapi.resolve.", "POST "+path, "resolve", h.resolve))
-	mux.Handle(path, instrument(log, "httpapi.resolve.", path, "resolve.method", func(w http.ResponseWriter, _ *http.Request) {
+	mux.Handle("POST "+path, instrument(log, nil, "httpapi.resolve.", "POST "+path, "resolve", h.resolve))
+	mux.Handle(path, instrument(log, nil, "httpapi.resolve.", path, "resolve.method", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Allow", "POST")
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 	}))
-	mux.Handle("/", instrument(log, "httpapi.resolve.", "/", "notfound", func(w http.ResponseWriter, _ *http.Request) {
+	mux.Handle("/", instrument(log, nil, "httpapi.resolve.", "/", "notfound", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found")
 	}))
 	return mux
@@ -176,10 +176,13 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 		out = append(out, resolvedJSON{Env: s.Env, ValueB64: base64.StdEncoding.EncodeToString(s.Value)})
 	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(bodyTimeout))
-	writeSized(w, http.StatusOK, "", struct {
+	err = writeSized(w, http.StatusOK, "", struct {
 		Secrets []resolvedJSON `json:"secrets"`
 	}{out})
 	charge(ctx, len(out)/secretsPerPace)
+	if err != nil {
+		return // cut off: not a delivery to report to the user
+	}
 	h.record(w, r, claim, len(out), "")
 }
 
@@ -187,14 +190,14 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 // guard's reason is not sent: it can name creators, and the caller may be anyone.
 func (h *resolveHandler) deny(w http.ResponseWriter, r *http.Request, pod model.PodIdentity, status int, reason string) {
 	h.a.ResolveDenied(r.Context(), pod, reason)
-	writeSized(w, status, reason, model.APIError{Error: reason})
+	_ = writeSized(w, status, reason, model.APIError{Error: reason})
 }
 
 // writeSized writes v as a JSON body with Content-Length set, so the response
 // ends with its last byte: once flushed, an HTTP/1.1 client reads to EOF
 // without waiting for the handler to return. code is the error code for the
-// request log ("" on success).
-func writeSized(w http.ResponseWriter, status int, code string, v any) {
+// request log ("" on success). It returns the error of the write, if any.
+func writeSized(w http.ResponseWriter, status int, code string, v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		status, code, b = http.StatusInternalServerError, "internal", []byte(`{"error":"internal"}`)
@@ -208,7 +211,8 @@ func writeSized(w http.ResponseWriter, status int, code string, v any) {
 	hdr.Set("Cache-Control", "no-store")
 	hdr.Set("Content-Length", strconv.Itoa(len(b)))
 	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	_, err = w.Write(b)
+	return err
 }
 
 // record flushes the response already written to w (complete, with its

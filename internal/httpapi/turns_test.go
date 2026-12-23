@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,9 +22,9 @@ func TestPerSourcePace(t *testing.T) {
 	now := time.Unix(0, 0)
 	served := 0
 	p := newPerSource(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served++ }))
-	p.now = func() time.Time { return now }
+	p.pace.now = func() time.Time { return now }
 	var slept time.Duration
-	p.sleep = func(d time.Duration) { slept += d }
+	p.pace.sleep = func(d time.Duration) { slept += d }
 	send := func(addr string, n int) {
 		for i := range n {
 			r := httptest.NewRequest(http.MethodPost, "/", nil)
@@ -56,12 +58,12 @@ func TestPerSourcePace(t *testing.T) {
 	if served != total {
 		t.Fatalf("served %d of %d", served, total)
 	}
-	for i := range 2 * paceSources {
+	for i := range 2 * paceKeys {
 		now = now.Add(time.Minute)
 		send(fmt.Sprintf("10.1.%d.%d", i/256, i%256), 1)
 	}
-	if len(p.free) > paceSources {
-		t.Fatalf("remembers %d sources", len(p.free))
+	if len(p.pace.free) > paceKeys {
+		t.Fatalf("remembers %d sources", len(p.pace.free))
 	}
 }
 
@@ -127,7 +129,7 @@ func TestDeliveredSecretsAreCharged(t *testing.T) {
 	h := newPerSource(NewResolveHandler(&fakePodVerifier{claim: goodClm}, &fakeResolver{secrets: secrets},
 		resolveGuard{mode: guard.ModeEnforced, allowed: true, since: vsTime}, &recAudit{}, slog.New(slog.DiscardHandler)))
 	now := time.Now()
-	h.now = func() time.Time { return now }
+	h.pace.now = func() time.Time { return now }
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", nil)
 	r.Header.Set("Authorization", "Bearer "+podToken)
 	rr := httptest.NewRecorder()
@@ -135,7 +137,7 @@ func TestDeliveredSecretsAreCharged(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status %d", rr.Code)
 	}
-	if got, want := h.free["192.0.2.1"].Sub(now), (1+50/secretsPerPace)*paceEach; got != want {
+	if got, want := h.pace.free["192.0.2.1"].Sub(now), (1+50/secretsPerPace)*paceEach; got != want {
 		t.Fatalf("booked %v, want %v", got, want)
 	}
 }
@@ -145,7 +147,7 @@ func TestDeliveredSecretsAreCharged(t *testing.T) {
 func TestManagementOneRequestPerUser(t *testing.T) {
 	entered, release := make(chan struct{}, maxPerUser), make(chan struct{})
 	var running, peak atomic.Int32
-	h := &handler{v: subVerifier{}, turns: newTurns(), turnWait: 5 * time.Second}
+	h := &handler{v: subVerifier{}, turns: newTurns(), turnWait: 5 * time.Second, pace: newPace()}
 	srv := h.authenticated(func(w http.ResponseWriter, _ *http.Request, p model.Principal) {
 		if p.Sub == "alice" {
 			peak.Store(max(peak.Load(), running.Add(1)))
@@ -215,5 +217,82 @@ func TestResolveWriteDeadlines(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != http.StatusOK || !slices.Equal(w.in, []time.Duration{turnTimeout, bodyTimeout}) {
 		t.Fatalf("status %d, deadlines %v, want 200 and [%v %v]", w.Code, w.in, turnTimeout, bodyTimeout)
+	}
+}
+
+// A client that goes away while it waits gets its connection dropped, not an
+// empty 200 that reads as "no secrets".
+func TestPerSourceClientGone(t *testing.T) {
+	h := newPerSource(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("served") }))
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	defer h.turns.take(context.Background(), "192.0.2.1", MaxPerSource)()
+	ctx, cancel := context.WithCancel(r.Context())
+	cancel()
+	defer func() {
+		if p := recover(); p != http.ErrAbortHandler {
+			t.Fatalf("ended with %v, want http.ErrAbortHandler", p)
+		}
+	}()
+	h.ServeHTTP(httptest.NewRecorder(), r.WithContext(ctx))
+}
+
+// cutWriter fails every body write, as after a write deadline.
+type cutWriter struct{ *httptest.ResponseRecorder }
+
+func (cutWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestResolveCutOffIsNotADelivery(t *testing.T) {
+	tests := []struct {
+		name string
+		w    http.ResponseWriter
+		want int
+	}{
+		{name: "delivered", w: httptest.NewRecorder(), want: 1},
+		{name: "cut off", w: cutWriter{httptest.NewRecorder()}, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &fakeResolver{secrets: twoSecrs}
+			h := NewResolveHandler(&fakePodVerifier{claim: goodClm}, res,
+				resolveGuard{mode: guard.ModeEnforced, allowed: true, since: vsTime}, &recAudit{}, slog.New(slog.DiscardHandler))
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", nil)
+			r.Header.Set("Authorization", "Bearer "+podToken)
+			h.ServeHTTP(tt.w, r)
+			if got := len(res.recorded); got != tt.want {
+				t.Fatalf("%d deliveries recorded, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// The management API's log grows with each user's pace, and by a few lines a
+// second for everyone who does not get a turn.
+func TestManagementLogIsBounded(t *testing.T) {
+	var logged bytes.Buffer
+	now := time.Now()
+	var slept time.Duration
+	h := &handler{v: subVerifier{}, log: slog.New(slog.NewJSONHandler(&logged, nil)), turns: newTurns(), turnWait: time.Second,
+		pace: newPace(), refused: &refusals{now: func() time.Time { return now }}}
+	h.pace.now = func() time.Time { return now }
+	h.pace.sleep = func(d time.Duration) { slept += d }
+	srv := h.instrument("/", "x", h.authenticated(func(http.ResponseWriter, *http.Request, model.Principal) {}))
+	send := func(auth string, n int) (lines int) {
+		logged.Reset()
+		for range n {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("Authorization", auth)
+			srv.ServeHTTP(httptest.NewRecorder(), r)
+		}
+		return strings.Count(logged.String(), "\n")
+	}
+	if n := send("none", 100); n != maxRefusals {
+		t.Fatalf("100 requests without a token wrote %d lines, want %d", n, maxRefusals)
+	}
+	if n := send("Bearer alice", paceBurst+1); n != paceBurst+1 || slept != paceEach {
+		t.Fatalf("a user's requests: %d lines, waited %v; want %d and %v", n, slept, paceBurst+1, paceEach)
+	}
+	now = now.Add(time.Second)
+	if n := send("none", 1); n != 1 || !strings.Contains(logged.String(), `"dropped_before":95`) {
+		t.Fatalf("the next second: %d lines: %s", n, logged.String())
 	}
 }

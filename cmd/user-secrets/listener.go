@@ -11,7 +11,7 @@ import (
 // cannot use up the memory. Further ones wait in the kernel's listen backlog until
 // one closes. One source address holds at most httpapi.MaxPerSource, so filling
 // the port takes 128 pods, and a connection that sends no request lasts 10 s.
-const maxResolveConns = 1024
+const maxResolveConns = 512
 
 // perSourceListener closes a new connection at once when its source address
 // already holds limit of them, and logs that at most once a minute.
