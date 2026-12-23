@@ -26,7 +26,9 @@ const (
 	chartDir   = "../../chart"
 	valuesFile = "../../chart/ci/lint-values.yaml"
 	releaseNS  = "us-system"
-	kindRole   = "Role"
+	// serviceName names the Role and the ServiceAccount.
+	serviceName = "user-secrets"
+	kindRole    = "Role"
 )
 
 // object is the part of a manifest these tests inspect.
@@ -324,7 +326,7 @@ func TestPodReaderRoles(t *testing.T) {
 					bindings = append(bindings, r.Metadata.Namespace)
 					sub := r.Subjects
 					if r.RoleRef.Kind != kindRole || r.RoleRef.Name != "user-secrets-pod-reader" || len(sub) != 1 ||
-						sub[0].Kind != "ServiceAccount" || sub[0].Name != "user-secrets" || sub[0].Namespace != releaseNS {
+						sub[0].Kind != "ServiceAccount" || sub[0].Name != serviceName || sub[0].Namespace != releaseNS {
 						t.Errorf("binding %s = %+v, want the service ServiceAccount", r.Metadata.Namespace, r)
 					}
 				default:
@@ -609,7 +611,7 @@ func TestUnverifiedRoleRules(t *testing.T) {
 		t.Fatalf("helm template: %v\n%s", err, out)
 	}
 	for _, o := range parse(t, out) {
-		if o.Kind != "Role" || o.Metadata.Name != "user-secrets" {
+		if o.Kind != "Role" || o.Metadata.Name != serviceName {
 			continue
 		}
 		for _, r := range []string{"pods", "configmaps"} {
@@ -636,7 +638,7 @@ func TestRoleRules(t *testing.T) {
 	}
 	var found bool
 	for _, o := range render(t) {
-		if o.Kind == "Role" && o.Metadata.Name == "user-secrets" {
+		if o.Kind == "Role" && o.Metadata.Name == serviceName {
 			if err := sigsyaml.Unmarshal(o.Raw, &role); err != nil {
 				t.Fatal(err)
 			}

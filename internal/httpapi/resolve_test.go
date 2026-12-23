@@ -65,7 +65,54 @@ func (g resolveGuard) Allows() (model.GuardMode, bool) { return g.mode, g.allowe
 func (g resolveGuard) State() guard.GuardState {
 	return guard.GuardState{State: "confirmed_bad", Mode: g.mode, Reason: g.reason}
 }
-func (g resolveGuard) VerifiedSince() time.Time { return g.since }
+func (g resolveGuard) Trusts(created time.Time) (model.GuardMode, bool, bool) {
+	after := created.Truncate(time.Second).After(g.since.Truncate(time.Second)) // as the guard does
+	return g.mode, g.allowed, g.mode == guard.ModeOverridden || after
+}
+
+// changingGuard allows at first; during is what it says once the pod was read.
+type changingGuard struct {
+	resolveGuard
+	during resolveGuard
+}
+
+func (g changingGuard) Trusts(created time.Time) (model.GuardMode, bool, bool) {
+	return g.during.Trusts(created)
+}
+
+// The policies stop being enforced while the pod is looked up, so its
+// annotations may be forged.
+func TestResolveChecksGuardAfterPod(t *testing.T) {
+	before := resolveGuard{mode: guard.ModeEnforced, allowed: true, since: vsTime}
+	tests := []struct {
+		name       string
+		during     resolveGuard
+		wantStatus int
+		wantReason string
+	}{
+		{"not enforced any more", resolveGuard{mode: guard.ModeEnforced, since: vsTime}, 503, "guard_not_verified"},
+		{"enforced again since", resolveGuard{mode: guard.ModeEnforced, allowed: true, since: goodClm.Created}, 403, "pod_predates_guard"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res, aud := &fakeResolver{secrets: twoSecrs}, &recAudit{}
+			h := NewResolveHandler(&fakePodVerifier{claim: goodClm}, res, changingGuard{before, tc.during}, aud, slog.New(slog.DiscardHandler))
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/resolve", nil)
+			r.Header.Set("Authorization", "Bearer "+podToken)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.wantStatus || !strings.Contains(w.Body.String(), tc.wantReason) {
+				t.Errorf("answer %d %s, want %d %s", w.Code, w.Body, tc.wantStatus, tc.wantReason)
+			}
+			if res.calls != 0 || len(res.recorded) != 0 {
+				t.Errorf("resolved %d times, recorded %v", res.calls, res.recorded)
+			}
+			if len(aud.denied) != 1 || aud.denied[0] != (deniedEvent{goodClm.Pod, tc.wantReason}) {
+				t.Errorf("audit = %+v", aud.denied)
+			}
+		})
+	}
+}
 
 type deliveryCall struct {
 	sub, app string

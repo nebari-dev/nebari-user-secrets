@@ -21,9 +21,10 @@ type resolvedEntry struct {
 // app, each under its delivered name NEBARI_SECRET_<suffix>, sorted by name.
 // A stored binding whose suffix fails ^[A-Z][A-Z0-9_]{0,63}$ is skipped, so
 // nothing is ever returned unprefixed or under a malformed name. An owner with no record gets
-// an empty list. If any value fails to decrypt, or the record names another
-// owner, nothing is returned: the error is crypto.ErrDecrypt and one key_event
-// decrypt_failed is emitted (detail: the secret name, or owner_mismatch). A master
+// an empty list. If any value fails to decrypt, or the record cannot be decoded
+// or names another owner, nothing is returned: the error is crypto.ErrDecrypt and
+// one key_event decrypt_failed is emitted (detail: the secret name,
+// invalid_record or owner_mismatch). A master
 // key that is not loaded gives crypto.ErrKEKUnavailable. Each returned secret
 // emits one secret_read audit line carrying g.
 func (s *SecretService) Resolve(ctx context.Context, c model.PodClaim, g model.GuardMode) ([]model.ResolvedSecret, error) {
@@ -36,12 +37,11 @@ func (s *SecretService) Resolve(ctx context.Context, c model.PodClaim, g model.G
 	}
 	// A record naming another owner is tampered or colliding: like one that
 	// does not open under its own owner's key, it is a decrypt failure.
-	if errors.Is(err, store.ErrOwnerMismatch) || (err == nil && rec.OwnerSub != owner) {
-		s.audit.KeyEvent(ctx, "decrypt_failed", owner, "", "owner_mismatch")
-		sp.RecordError(crypto.ErrDecrypt)
-		return nil, crypto.ErrDecrypt
+	if err == nil && rec.OwnerSub != owner {
+		err = store.ErrOwnerMismatch
 	}
 	if err != nil {
+		err = s.checkOpened(ctx, owner, "", err)
 		sp.RecordError(err)
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -274,12 +275,17 @@ func TestResolveErrors(t *testing.T) {
 		wantErr   error
 		wantEmpty bool
 		wantKeys  int
+		// wantDetail is the key event's detail; empty means owner_mismatch.
+		wantDetail string
 	}{
 		{name: "no record gives an empty list", noRecord: true, wantEmpty: true},
 		{name: "store error passes through", wrapStore: func(s store.SecretStore) store.SecretStore { return failingGet{s, boom} }, wantErr: boom},
 		{name: "store owner mismatch is a decrypt failure", wrapStore: func(s store.SecretStore) store.SecretStore {
 			return failingGet{s, store.ErrOwnerMismatch}
 		}, wantErr: crypto.ErrDecrypt, wantKeys: 1},
+		{name: "undecodable record is a decrypt failure", wrapStore: func(s store.SecretStore) store.SecretStore {
+			return failingGet{s, fmt.Errorf("%w: cannot decode record", store.ErrUnreadable)}
+		}, wantErr: crypto.ErrDecrypt, wantKeys: 1, wantDetail: "invalid_record"},
 		{name: "record naming another owner is a decrypt failure", wrapStore: func(s store.SecretStore) store.SecretStore {
 			return otherOwner{s}
 		}, wantErr: crypto.ErrDecrypt, wantKeys: 1},
@@ -308,8 +314,9 @@ func TestResolveErrors(t *testing.T) {
 				t.Fatalf("keys %+v reads %+v", e.audit.keys, e.audit.reads)
 			}
 			for _, k := range e.audit.keys {
-				if k != (keyEvent{event: "decrypt_failed", owner: alice.Sub, detail: "owner_mismatch"}) {
-					t.Fatalf("key event %+v, want decrypt_failed owner_mismatch for alice", k)
+				detail := cmp.Or(tt.wantDetail, "owner_mismatch")
+				if k != (keyEvent{event: "decrypt_failed", owner: alice.Sub, detail: detail}) {
+					t.Fatalf("key event %+v, want decrypt_failed %s for alice", k, detail)
 				}
 			}
 		})

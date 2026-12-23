@@ -147,26 +147,36 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("kubernetes config: %w", err)
 	}
-	cs, guardCS, err := newClientsets(rc, cfg.Kubernetes)
+	cs, err := newClientsets(rc, cfg.Kubernetes)
 	if err != nil {
 		return err
 	}
 
 	aud := audit.NewSlogAuditSink(logger)
-	st := store.NewKubernetesSecretStore(cs, cfg.Namespace, time.Now)
-	kek := crypto.NewKubernetesKEK(cs, cfg.Namespace, st, aud)
-	sealer := crypto.NewSealer(kek, rand.Reader)
-	svc := service.NewSecretService(st, sealer, aud, reg, cfg.Limits, time.Now)
+	newService := func(c kubernetes.Interface) (*service.SecretService, *crypto.KubernetesKEK) {
+		st := store.NewKubernetesSecretStore(c, cfg.Namespace, time.Now)
+		kek := crypto.NewKubernetesKEK(c, cfg.Namespace, st, aud)
+		return service.NewSecretService(st, crypto.NewSealer(kek, rand.Reader), aud, reg, cfg.Limits, time.Now), kek
+	}
+	delivery, kek := newService(cs.delivery)
+	manage, manageKEK := newService(cs.management)
+	loadKeys := func(ctx context.Context) error {
+		if err := kek.Bootstrap(ctx); err != nil {
+			return err
+		}
+		return manageKEK.Load(ctx)
+	}
 
 	keys := auth.NewJWKSKeySet(cfg.Keycloak.JWKSURL, jwksClient(), time.Now)
 	verifier := auth.NewSessionVerifier(keys, cfg.Keycloak.Issuers, cfg.Keycloak.ClientID, time.Now)
-	g, guardStarters, err := newGuard(cfg, guardCS, reg, aud)
+	g, guardStarters, err := newGuard(cfg, cs.guard, reg, aud)
 	if err != nil {
 		return err
 	}
-	mgmt := httpapi.NewManagementHandler(verifier, svc, reg, g, logger)
-	pods := podidentity.NewPodVerifier(podidentity.NewKubeTokenReviewer(cs), podidentity.NewKubePodGetter(cs), reg)
-	resolve := httpapi.NewResolveHandler(pods, svc, g, aud, logger)
+	mgmt := httpapi.NewManagementHandler(verifier, manage, reg, g, logger)
+	pods := podidentity.NewPodVerifier(podidentity.NewKubeTokenReviewer(cs.delivery),
+		podidentity.NewKubePodGetter(cs.delivery), reg)
+	resolve := httpapi.NewResolveHandler(pods, delivery, g, aud, logger)
 
 	certs, err := newCertReloader(cfg.TLS.CertFile, cfg.TLS.KeyFile, logger)
 	if err != nil {
@@ -190,7 +200,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	// never delay the health server or the master-key bootstrap.
 	startGuard(ctx, g, guardStarters, logger)
 
-	if err := loadMasterKey(ctx, kek.Bootstrap, sleepCtx, onReady, logger); err != nil {
+	if err := loadMasterKey(ctx, loadKeys, sleepCtx, onReady, logger); err != nil {
 		return err
 	}
 
@@ -217,23 +227,35 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 	return nil
 }
 
-// newClientsets returns two clientsets on rc. The first, for the store, the
-// master key and pod verification, has one rate limiter shared by all API
-// groups, set from k. The second is the guard's alone, with client-go's
-// defaults, so resolve traffic never queues the guard's probes. rc is not
-// modified.
-func newClientsets(rc *rest.Config, k config.Kubernetes) (*kubernetes.Clientset, *kubernetes.Clientset, error) {
-	src := rest.CopyConfig(rc)
-	src.QPS, src.Burst = k.QPS, k.Burst
-	cs, err := kubernetes.NewForConfig(src)
-	if err != nil {
-		return nil, nil, fmt.Errorf("kubernetes client: %w", err)
+// clientsets are the service's Kubernetes clients, each with its own rate
+// limiter, so that signed-in users filling the management API's cannot delay
+// deliveries, and neither can delay the guard.
+type clientsets struct {
+	delivery   *kubernetes.Clientset // resolve: pod verification, records, master key
+	management *kubernetes.Clientset // the management API: records, master key
+	guard      *kubernetes.Clientset
+}
+
+// newClientsets builds the clients on rc, which it does not modify. In each, one
+// limiter is shared by all API groups: set from k, or client-go's defaults for
+// the guard.
+func newClientsets(rc *rest.Config, k config.Kubernetes) (clientsets, error) {
+	limited := rest.CopyConfig(rc)
+	limited.QPS, limited.Burst = k.QPS, k.Burst
+	var cs clientsets
+	for _, c := range []struct {
+		out  **kubernetes.Clientset
+		rc   *rest.Config
+		name string
+	}{
+		{&cs.delivery, limited, "delivery"}, {&cs.management, limited, "management"}, {&cs.guard, rc, "guard"},
+	} {
+		var err error
+		if *c.out, err = kubernetes.NewForConfig(rest.CopyConfig(c.rc)); err != nil {
+			return clientsets{}, fmt.Errorf("kubernetes %s client: %w", c.name, err)
+		}
 	}
-	guardCS, err := kubernetes.NewForConfig(rest.CopyConfig(rc))
-	if err != nil {
-		return nil, nil, fmt.Errorf("kubernetes guard client: %w", err)
-	}
-	return cs, guardCS, nil
+	return cs, nil
 }
 
 // starter is a guard dependency that runs until ctx ends (the informers).

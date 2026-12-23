@@ -37,8 +37,8 @@ type PodClaimVerifier interface {
 // GuardAllower is the part of *guard.Guard the resolve handler uses.
 type GuardAllower interface {
 	Allows() (model.GuardMode, bool)
+	Trusts(created time.Time) (mode model.GuardMode, allowed, after bool)
 	State() guard.GuardState
-	VerifiedSince() time.Time
 }
 
 // Resolver is the part of *service.SecretService the resolve handler uses.
@@ -96,8 +96,10 @@ const statusWriteTimeout = 5 * time.Second
 // 503 kubernetes_unavailable.
 const resolveTimeout = 20 * time.Second
 
-// resolve answers in the order fixed by the contract: guard, token, pod age,
-// then the owner's record. Every denial emits one resolve_denied line.
+// resolve answers in the order fixed by the contract: guard, token, guard again
+// with the pod's age, then the owner's record. The first guard check only saves
+// work. The second decides: the policies may stop being enforced, and the pod's
+// annotations be forged, while the pod is looked up. Every denial emits one resolve_denied line.
 // Delivery status is recorded only when the guard allowed the call, the pod
 // passed verification (or was verified but is not registered), and the pod
 // passed the pod age check, so a pod whose annotations cannot be trusted never
@@ -105,14 +107,8 @@ const resolveTimeout = 20 * time.Second
 func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
 	defer cancel()
-	mode, ok := h.g.Allows()
-	if !ok {
-		h.a.ResolveDenied(ctx, model.PodIdentity{}, reasonGuardNotVerified)
-		// The reason is fixed text from the guard, never a value.
-		writeSized(w, http.StatusServiceUnavailable, reasonGuardNotVerified, struct {
-			Error  string `json:"error"`
-			Reason string `json:"reason"`
-		}{reasonGuardNotVerified, h.g.State().Reason})
+	if _, ok := h.g.Allows(); !ok {
+		h.denyGuard(w, r, model.PodIdentity{})
 		return
 	}
 
@@ -138,13 +134,14 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 		notRegistered = true
 	}
 
-	if mode != guard.ModeOverridden {
-		created := claim.Created.Truncate(time.Second)
-		since := h.g.VerifiedSince().Truncate(time.Second)
-		if !created.After(since) {
-			h.deny(w, r, claim.Pod, http.StatusForbidden, reasonPredatesGuard)
-			return
-		}
+	mode, allowed, after := h.g.Trusts(claim.Created)
+	if !allowed {
+		h.denyGuard(w, r, claim.Pod)
+		return
+	}
+	if !after {
+		h.deny(w, r, claim.Pod, http.StatusForbidden, reasonPredatesGuard)
+		return
 	}
 	if notRegistered {
 		h.deny(w, r, claim.Pod, http.StatusForbidden, podidentity.ReasonNotReg)
@@ -175,6 +172,16 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 		Secrets []resolvedJSON `json:"secrets"`
 	}{out})
 	h.record(w, r, claim, len(out), "")
+}
+
+// denyGuard is deny for a guard that is not verified, with the guard's reason:
+// fixed text, never a value.
+func (h *resolveHandler) denyGuard(w http.ResponseWriter, r *http.Request, pod model.PodIdentity) {
+	h.a.ResolveDenied(r.Context(), pod, reasonGuardNotVerified)
+	writeSized(w, http.StatusServiceUnavailable, reasonGuardNotVerified, struct {
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
+	}{reasonGuardNotVerified, h.g.State().Reason})
 }
 
 // deny emits the resolve_denied line and writes the code-only error body.

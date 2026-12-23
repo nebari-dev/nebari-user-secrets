@@ -26,8 +26,10 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/audit"
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
@@ -340,7 +342,7 @@ func TestTLSServerProtocols(t *testing.T) {
 		build     func() *http.Server
 		wantProto string
 	}{
-		{name: "management keeps HTTP/2", build: mgmt, wantProto: "HTTP/2.0"},
+		{name: "management is HTTP/1.1 only", build: mgmt, wantProto: "HTTP/1.1"},
 		{name: "resolve is HTTP/1.1 only", build: resolve, wantProto: "HTTP/1.1"},
 	}
 	for _, tt := range tests {
@@ -424,29 +426,36 @@ func TestNewClientsets(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rc := &rest.Config{Host: "https://kube.example"}
-			cs, guardCS, err := newClientsets(rc, tt.k)
+			cs, err := newClientsets(rc, tt.k)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if rc.QPS != 0 || rc.Burst != 0 || rc.RateLimiter != nil {
 				t.Errorf("rc modified: qps %v burst %d limiter %v", rc.QPS, rc.Burst, rc.RateLimiter)
 			}
-			// One limiter for every API group the store, master key and pod
-			// verifier use, at the configured rate.
-			core := cs.CoreV1().RESTClient().GetRateLimiter()
-			if got := core.QPS(); got != tt.k.QPS {
-				t.Errorf("service qps %v, want %v", got, tt.k.QPS)
+			limiters := map[flowcontrol.RateLimiter]bool{}
+			for _, c := range []struct {
+				name string
+				cs   *kubernetes.Clientset
+				qps  float32
+			}{
+				{"delivery", cs.delivery, tt.k.QPS},
+				{"management", cs.management, tt.k.QPS},
+				{"guard", cs.guard, rest.DefaultQPS},
+			} {
+				core := c.cs.CoreV1().RESTClient().GetRateLimiter()
+				if got := core.QPS(); got != c.qps {
+					t.Errorf("%s qps %v, want %v", c.name, got, c.qps)
+				}
+				if limiters[core] {
+					t.Errorf("%s shares another client's limiter", c.name)
+				}
+				limiters[core] = true
 			}
-			if authn := cs.AuthenticationV1().RESTClient().GetRateLimiter(); authn != core {
+			// One limiter for every API group pod verification uses.
+			authn, core := cs.delivery.AuthenticationV1().RESTClient(), cs.delivery.CoreV1().RESTClient()
+			if authn.GetRateLimiter() != core.GetRateLimiter() {
 				t.Error("authentication/v1 does not share the core/v1 limiter")
-			}
-			// The guard's client has client-go's defaults and shares nothing.
-			gcore := guardCS.CoreV1().RESTClient().GetRateLimiter()
-			if gcore == core {
-				t.Error("guard shares the service limiter")
-			}
-			if got := gcore.QPS(); got != rest.DefaultQPS {
-				t.Errorf("guard qps %v, want %v", got, rest.DefaultQPS)
 			}
 		})
 	}
@@ -528,14 +537,15 @@ func TestGuardGrace(t *testing.T) {
 	}
 }
 
-// Users' requests that fill their client's rate limit must not hold up the guard.
-func TestGuardHasItsOwnRateLimit(t *testing.T) {
+// Users' management requests that fill their client's rate limit must hold up
+// neither deliveries nor the guard.
+func TestManagementCannotDelayOthers(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"kind":"ConfigMap","apiVersion":"v1","metadata":{"name":"x"}}`)
 	}))
 	defer srv.Close()
-	requests, guardOnly, err := newClientsets(&rest.Config{Host: srv.URL}, config.Kubernetes{QPS: 5, Burst: 10})
+	clients, err := newClientsets(&rest.Config{Host: srv.URL}, config.Kubernetes{QPS: 5, Burst: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +554,7 @@ func TestGuardHasItsOwnRateLimit(t *testing.T) {
 	defer wg.Wait()
 	defer cancel()
 	for range 200 {
-		wg.Go(func() { _, _ = requests.CoreV1().ConfigMaps("ns").Get(ctx, "x", metav1.GetOptions{}) })
+		wg.Go(func() { _, _ = clients.management.CoreV1().ConfigMaps("ns").Get(ctx, "x", metav1.GetOptions{}) })
 	}
 	within := func(d time.Duration) context.Context {
 		c, stop := context.WithTimeout(ctx, d)
@@ -553,14 +563,17 @@ func TestGuardHasItsOwnRateLimit(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, err := requests.CoreV1().ConfigMaps("ns").Get(within(time.Second), "x", metav1.GetOptions{}); err != nil {
+		_, err := clients.management.CoreV1().ConfigMaps("ns").Get(within(time.Second), "x", metav1.GetOptions{})
+		if err != nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the request client never filled up: this test proves nothing")
+			t.Fatal("the management client never filled up: this test proves nothing")
 		}
 	}
-	if _, err := guardOnly.CoreV1().ConfigMaps("ns").Get(within(time.Second), "x", metav1.GetOptions{}); err != nil {
-		t.Fatalf("the guard's client waits for the users' requests: %v", err)
+	for name, c := range map[string]*kubernetes.Clientset{"delivery": clients.delivery, "guard": clients.guard} {
+		if _, err := c.CoreV1().ConfigMaps("ns").Get(within(time.Second), "x", metav1.GetOptions{}); err != nil {
+			t.Errorf("the %s client waits for management requests: %v", name, err)
+		}
 	}
 }

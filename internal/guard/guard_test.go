@@ -1723,3 +1723,55 @@ func TestRunTimingInvariants(t *testing.T) {
 		})
 	}
 }
+
+func TestGuardTrusts(t *testing.T) {
+	since := server0.Add(VerifiedSinceMargin)
+	verify := func(e *env) { e.g.Evaluate(context.Background()) }
+	tests := []struct {
+		name           string
+		arm            func(e *env)
+		created        time.Time
+		allowed, after bool
+	}{
+		{"created after", verify, since.Add(time.Second), true, true},
+		{"created in the same second", verify, since.Add(999 * time.Millisecond), true, false},
+		{"created before", verify, since.Add(-time.Second), true, false},
+		{"another replica moved it", func(e *env) {
+			verify(e)
+			e.s.mu.Lock()
+			defer e.s.mu.Unlock()
+			e.s.stored.VerifiedSince = since.Add(time.Minute)
+		}, since.Add(time.Second), true, false},
+		{"confirmed bad", func(e *env) {
+			verify(e)
+			e.probe(labelledAdmitted, nil)
+			verify(e)
+		}, since.Add(time.Second), false, true},
+		{"unknown within the grace period", func(e *env) {
+			verify(e)
+			e.probe(ProbeResult{}, errors.New("down"))
+			verify(e)
+		}, since.Add(time.Second), true, true},
+		{"unknown after it", func(e *env) {
+			verify(e)
+			e.probe(ProbeResult{}, errors.New("down"))
+			verify(e)
+			e.clock.add(2 * time.Minute)
+		}, since.Add(time.Second), false, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, enforced)
+			tc.arm(e)
+			if m, allowed, after := e.g.Trusts(tc.created); m != enforced || allowed != tc.allowed || after != tc.after {
+				t.Fatalf("Trusts = %v %v %v, want %v %v", m, allowed, after, tc.allowed, tc.after)
+			}
+		})
+	}
+	t.Run("override", func(t *testing.T) {
+		g := NewGuard(nil, nil, Expectation{}, nil, nil, &fakeAudit{}, ModeOverridden, time.Minute, time.Now)
+		if m, allowed, after := g.Trusts(time.Time{}); m != ModeOverridden || !allowed || !after {
+			t.Fatalf("Trusts = %v %v %v", m, allowed, after)
+		}
+	})
+}

@@ -510,14 +510,33 @@ func (g *Guard) Allows() (model.GuardMode, bool) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.mode, g.allowsLocked()
+}
+
+func (g *Guard) allowsLocked() bool {
 	switch g.state.State {
 	case StateVerified:
-		return g.mode, true
+		return true
 	case StateUnknown:
-		return g.mode, g.graceOK && g.now().Sub(g.unknownSince) < g.grace
+		return g.graceOK && g.now().Sub(g.unknownSince) < g.grace
 	default:
-		return g.mode, false
+		return false
 	}
+}
+
+// Trusts reports whether a pod created at the given time may receive secrets:
+// allowed as Allows does, and after whether it was created later than
+// VerifiedSince (whole seconds, the precision of creationTimestamp). Call it
+// after reading the pod. Allows alone, asked before, proves nothing about
+// annotations read later, and two separate calls can straddle a weak period.
+func (g *Guard) Trusts(created time.Time) (mode model.GuardMode, allowed, after bool) {
+	if g.mode == ModeOverridden {
+		return g.mode, true, true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	since := g.verifiedSinceLocked()
+	return g.mode, g.allowsLocked(), created.Truncate(time.Second).After(since.Truncate(time.Second))
 }
 
 // State returns the current state for the status route.
@@ -536,6 +555,10 @@ func (g *Guard) VerifiedSince() time.Time {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.verifiedSinceLocked()
+}
+
+func (g *Guard) verifiedSinceLocked() time.Time {
 	if st, ok := g.store.Stored(); ok && st.VerifiedSince.After(g.verifiedSince) {
 		g.verifiedSince = st.VerifiedSince
 	}

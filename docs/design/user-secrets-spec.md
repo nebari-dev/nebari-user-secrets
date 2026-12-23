@@ -765,7 +765,8 @@ Notebook / jhub-apps spawn (enabled):
     → API server: injector webhook (:9443) → Injector.Patch → init container, volumes, token, trust bundle, mounts, wrapper in args
     → policy A (shape) and policy B (creator, namespace, app) admit the patched pod
   pod: user-secrets-init fetch → POST /api/v1/resolve (TLS, verified with nebari-trust-bundle)
-    → Guard.Allows → PodVerifier.Verify → TokenReview → GetPod → UID, annotations, registry
+    → Guard.Allows (early refusal) → PodVerifier.Verify → TokenReview → GetPod → UID, annotations, registry
+    → Guard.Trusts(pod creation time): verified now, and created after verifiedSince, in one check made after the pod was read
     → SecretService.Resolve → store Get → Sealer.Open per enabled secret → AuditSink.SecretRead; store.RecordDelivery
     → FileWriter.WriteAll, WriteStatus; copy self to the wrapper volume
   main container: [entrypoint] → user-secrets-env -- sh -c 'umask 0002; exec "$0" "$@"' jupyterhub-singleuser ...
