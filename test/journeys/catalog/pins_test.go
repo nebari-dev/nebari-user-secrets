@@ -60,6 +60,7 @@ func TestLoadPins(t *testing.T) {
 		{name: "quote", in: "A=\"x\"\n", wantErr: "line 1"},
 		{name: "backslash", in: "A=x\\\nB=1\n", wantErr: "line 1"},
 		{name: "trailing space", in: "A=x \n", wantErr: "line 1"},
+		{name: "sed command", in: "A=x|;e id\n", wantErr: "line 1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -485,7 +486,9 @@ func unpinnedSteps(b []byte, pins catalog.Pins) []string {
 	var wf struct {
 		Jobs map[string]struct {
 			step
-			Steps []step `json:"steps"`
+			Steps     []step `json:"steps"`
+			Container any    `json:"container"`
+			Services  any    `json:"services"`
 		} `json:"jobs"`
 	}
 	if err := yaml.Unmarshal(b, &wf); err != nil {
@@ -493,6 +496,9 @@ func unpinnedSteps(b []byte, pins catalog.Pins) []string {
 	}
 	var bad []string
 	for name, job := range wf.Jobs {
+		if job.Container != nil || job.Services != nil {
+			bad = append(bad, fmt.Sprintf("job %s: container and services images are not checked here", name))
+		}
 		for _, s := range append(job.Steps, job.step) {
 			if s.Uses == "" {
 				continue
@@ -519,6 +525,9 @@ func unpinnedSteps(b []byte, pins catalog.Pins) []string {
 				}
 			case "golangci/golangci-lint-action":
 				cached = fmt.Sprint(s.With["skip-cache"]) != "true"
+				if s.With["version"] == nil {
+					bad = append(bad, fmt.Sprintf("job %s: golangci-lint without version", name))
+				}
 			}
 			if cached {
 				bad = append(bad, fmt.Sprintf("job %s: %s restores a cache", name, s.Uses))
@@ -545,7 +554,13 @@ func TestUnpinnedSteps(t *testing.T) {
 		{name: "cache on, name in another case",
 			steps: "- uses: Actions/Setup-Go" + sha + "\n  with: {cache: true, go-version: '${{ env.GO_VERSION }}'}",
 			want:  "restores a cache"},
-		{name: "lint cache", steps: "- uses: golangci/golangci-lint-action" + sha, want: "restores a cache"},
+		{name: "lint cache",
+			steps: "- uses: golangci/golangci-lint-action" + sha + "\n  with: {version: '${{ env.GO_VERSION }}'}",
+			want:  "restores a cache"},
+		{name: "lint without a version",
+			steps: "- uses: golangci/golangci-lint-action" + sha + "\n  with: {skip-cache: true}",
+			want:  "without version"},
+		{name: "job container", steps: "- run: x\n\bcontainer: golang:1.26", want: "container and services"},
 		{name: "cache action", steps: "- uses: actions/cache/restore" + sha, want: "restores a cache"},
 		{name: "literal Go version", steps: setup("cache: false, go-version: 1.26"), want: "go-version: 1.26"},
 		{name: "no Go version", steps: setup("cache: false"), want: "without go-version"},
@@ -555,6 +570,7 @@ func TestUnpinnedSteps(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			wf := "jobs:\n  x:\n    steps:\n      " + strings.ReplaceAll(tt.steps, "\n", "\n      ") + "\n"
+			wf = strings.ReplaceAll(wf, "      \b", "    ") // \b starts a line of the job itself
 			got := unpinnedSteps([]byte(wf), catalog.Pins{"GO_VERSION": "9.9.9"})
 			if tt.want == "" && len(got) == 0 {
 				return
@@ -583,6 +599,11 @@ func TestLoadPinsScript(t *testing.T) {
 		{name: "last line without a newline", pins: "KIND_VERSION=v9.9.9\nPATH=/x", wantErr: true},
 		{name: "multi-line syntax of GITHUB_ENV", pins: "GOFLAGS<<A_VERSION=\n", wantErr: true},
 		{name: "indented", pins: " GOFLAGS=-x\n", wantErr: true},
+		{name: "sed command after an image", pins: "SOCAT_IMAGE=a/b@sha256:1|;e id\n", wantErr: true},
+		{name: "make function", pins: "X_VERSION=$(shell id)\n", wantErr: true},
+		{name: "shell command", pins: "POLICY_NODE_IMAGES=a b;id\n", wantErr: true},
+		{name: "space in a single value", pins: "GO_BUILDER_IMAGE=a --build-arg=b\n", wantErr: true},
+		{name: "empty value", pins: "KIND_VERSION=\n", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
