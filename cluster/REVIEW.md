@@ -30,21 +30,28 @@ Unrelated pods, scheduler bindings, kubelet status updates and kubelet token min
   - `impersonate` on ServiceAccounts, or `create` on `serviceaccounts/token`;
   - creating pods, or any object whose controller creates pods (Deployments, StatefulSets, DaemonSets, ReplicaSets, ReplicationControllers, Jobs, CronJobs, or a custom resource such as `DaskCluster`): the pod can set `serviceAccountName` to the creator and read its token;
   - `create` or `get` on `pods/exec` or `pods/attach`, or `pods/ephemeralcontainers`, on the creator's own pod;
-  - reading Secrets, where a ServiceAccount token Secret exists for the creator, or creating them, which makes one.
+  - reading Secrets, where a ServiceAccount token Secret exists for the creator, or creating them, which makes one;
+  - changing something that already runs as the creator: `patch` or `update` on its pod or workload object (Policy A does not cover it, since the creator's own pod is unlabelled), or on a ConfigMap or Secret it loads configuration or code from.
 
-  The built-in `edit` role grants nearly all of these, so nobody but admins should hold it in a creator's namespace. Check each non-admin principal with access to that namespace:
+  The built-in `edit` role grants nearly all of these, so nobody but admins should hold it in a creator's namespace. Check each non-admin principal with access to that namespace. Every line should say `no`:
 
   ```bash
-  for check in "impersonate serviceaccounts" "create serviceaccounts/token" \
-      "create pods" "create deployments.apps" "create statefulsets.apps" "create daemonsets.apps" \
-      "create replicasets.apps" "create replicationcontrollers" "create jobs.batch" "create cronjobs.batch" \
-      "create pods/exec" "get pods/exec" "create pods/attach" "get pods/attach" \
-      "update pods/ephemeralcontainers" "patch pods/ephemeralcontainers" \
-      "get secrets" "list secrets" "create secrets"; do
-    echo "$check: $(kubectl auth can-i $check --as=<user> -n <creator namespace>)"
+  can() { echo "$*: $(kubectl auth can-i "$@" --as=<user> -n <creator namespace>)"; }
+  can impersonate serviceaccounts
+  can create serviceaccounts --subresource=token
+  for verb in create patch update; do
+    for resource in pods secrets configmaps replicationcontrollers deployments.apps statefulsets.apps \
+        daemonsets.apps replicasets.apps jobs.batch cronjobs.batch daskclusters.gateway.dask.org; do
+      can $verb $resource
+    done
   done
+  for verb in get list watch; do can $verb secrets; done
+  for sub in exec attach; do can create pods --subresource=$sub; can get pods --subresource=$sub; done
+  for verb in patch update; do can $verb pods --subresource=ephemeralcontainers; done
   ```
-- Only admins may hold `pods/exec` or `pods/attach` in a namespace whose pods receive secrets. Either one lets its holder read the delivered files in any user's pod there, and the policies do not cover them. The built-in `edit` role grants both, so check each non-admin principal with access to those namespaces with `kubectl auth can-i create pods/exec`, `get pods/exec`, `create pods/attach` and `get pods/attach` (`--as=<user> -n <consumer namespace>`).
+
+  Write subresources with `--subresource`: `can-i create pods/exec` asks about a pod named `exec`, and answers `no` for someone who can exec into every pod. Add any other custom resource whose controller creates pods in that namespace.
+- Only admins may hold `pods/exec` or `pods/attach` in a namespace whose pods receive secrets. Either one lets its holder read the delivered files in any user's pod there, and the policies do not cover them. The built-in `edit` role grants both. Check each non-admin principal with access to those namespaces with the `exec` and `attach` line above, using the consumer namespace.
 
 ## Namespace
 
