@@ -46,12 +46,14 @@ func viewOf(e model.SecretEntry) model.SecretSummary {
 }
 
 // checkOpened turns err into crypto.ErrDecrypt, with a decrypt_failed event, when
-// owner's record does not open or names another owner: it was tampered with or
-// damaged, and retrying cannot help.
+// owner's record cannot be decoded, does not open or names another owner: it was
+// tampered with or damaged, and retrying cannot help.
 func (s *SecretService) checkOpened(ctx context.Context, owner, secret string, err error) error {
 	switch {
 	case errors.Is(err, store.ErrOwnerMismatch):
 		s.audit.KeyEvent(ctx, "decrypt_failed", owner, "", "owner_mismatch")
+	case errors.Is(err, store.ErrUnreadable):
+		s.audit.KeyEvent(ctx, "decrypt_failed", owner, "", "invalid_record")
 	case errors.Is(err, crypto.ErrDecrypt):
 		s.audit.KeyEvent(ctx, "decrypt_failed", owner, "", secret)
 	default:
@@ -150,11 +152,9 @@ func (s *SecretService) Upsert(ctx context.Context, u model.Principal, in Upsert
 		sp.RecordError(err)
 		return model.SecretSummary{}, false, err
 	}
+	conflicted := "" // what the last attempt that hit a conflict was doing
 	for range maxAttempts {
 		sum, created, rotated, err := s.upsertOnce(ctx, u, in)
-		if errors.Is(err, store.ErrConflict) {
-			continue
-		}
 		action := "update"
 		switch {
 		case created:
@@ -162,8 +162,16 @@ func (s *SecretService) Upsert(ctx context.Context, u model.Principal, in Upsert
 		case rotated:
 			action = "rotate"
 		}
+		if errors.Is(err, store.ErrConflict) {
+			conflicted = action
+			continue
+		}
 		if err != nil {
-			if errors.Is(err, store.ErrUnconfirmed) {
+			// The client library resends a write whose answer was an error, so
+			// an attempt that ended in a conflict may have landed.
+			if conflicted != "" {
+				s.audit.SecretWrite(ctx, u.Sub, u.Sub, in.Name, conflicted+"_unconfirmed")
+			} else if errors.Is(err, store.ErrUnconfirmed) {
 				s.audit.SecretWrite(ctx, u.Sub, u.Sub, in.Name, action+"_unconfirmed")
 			}
 			err = s.checkOpened(ctx, u.Sub, in.Name, err)
@@ -262,9 +270,8 @@ func (s *SecretService) Delete(ctx context.Context, u model.Principal, name stri
 			continue
 		}
 		if err != nil {
-			// Gone after a conflict: the client library resends a write whose
-			// answer was an error, so our own first attempt may have landed.
-			if errors.Is(err, store.ErrUnconfirmed) || (conflicted && errors.Is(err, ErrNotFound)) {
+			// As in Upsert, an attempt that ended in a conflict may have landed.
+			if conflicted || errors.Is(err, store.ErrUnconfirmed) {
 				s.audit.SecretWrite(ctx, u.Sub, u.Sub, name, "delete_unconfirmed")
 			}
 			err = s.checkOpened(ctx, u.Sub, name, err)

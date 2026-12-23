@@ -432,12 +432,14 @@ func TestRefreshOutlivesCallerAndRetries(t *testing.T) {
 	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	tests := []struct {
 		name  string
-		fails bool // the refresh at cacheMaxAge fails
+		fails bool          // the refresh at cacheMaxAge fails
+		hangs time.Duration // how long the failing read takes
 		after time.Duration
 		want  error
 	}{
 		{name: "caller gone", want: ErrKEKUnavailable},
 		{name: "failed, before the pause ends", fails: true, after: refreshTimeout - time.Second},
+		{name: "timed out, before the pause ends", fails: true, hangs: refreshTimeout, after: refreshTimeout - time.Second},
 		{name: "failed, tried again", fails: true, after: refreshTimeout, want: ErrKEKUnavailable},
 	}
 	for _, tc := range tests {
@@ -454,6 +456,9 @@ func TestRefreshOutlivesCallerAndRetries(t *testing.T) {
 				t.Fatal(err)
 			}
 			cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if down {
+					now = now.Add(tc.hangs)
+				}
 				return down, nil, errors.New("down")
 			})
 			ct, err := WrapWithKey(key32(1), key32(9), "s")

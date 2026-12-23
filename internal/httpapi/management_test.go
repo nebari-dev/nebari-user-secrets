@@ -492,7 +492,7 @@ func (p *spanText) String() string {
 
 func (p *spanText) attrs(kvs []attribute.KeyValue) {
 	for _, kv := range kvs {
-		p.add(kv.Key, kv.Value.Emit())
+		p.add(kv.Key, kv.Value.String())
 	}
 }
 

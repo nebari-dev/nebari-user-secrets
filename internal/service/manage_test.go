@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -476,6 +475,52 @@ func TestDeleteResentIsAudited(t *testing.T) {
 	}
 }
 
+// The same, when the record cannot be read again after the conflict.
+func TestConflictThenErrorIsAudited(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		do   func(*env) error
+		want string
+	}{
+		{"rotate", func(e *env) error {
+			_, _, err := e.svc.Upsert(ctx, alice, UpsertInput{Name: "s", Value: []byte("w")})
+			return err
+		}, "rotate_unconfirmed"},
+		{"delete", func(e *env) error { return e.svc.Delete(ctx, alice, "s") }, "delete_unconfirmed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			if _, _, err := e.svc.Upsert(ctx, alice, UpsertInput{Name: "s", Value: []byte("v")}); err != nil {
+				t.Fatal(err)
+			}
+			e.audit.events = nil
+			e.svc.store = &readsOnce{SecretStore: landsThenConflicts{e.st}}
+			if err := tt.do(e); err == nil {
+				t.Fatal("want an error")
+			}
+			if want := (writeEvent{alice.Sub, alice.Sub, "s", tt.want}); len(e.audit.events) != 1 || e.audit.events[0] != want {
+				t.Fatalf("events %+v, want %+v", e.audit.events, want)
+			}
+		})
+	}
+}
+
+// readsOnce fails every Get after the first.
+type readsOnce struct {
+	store.SecretStore
+	read bool
+}
+
+func (r *readsOnce) Get(ctx context.Context, sub string) (*model.OwnerRecord, string, error) {
+	if r.read {
+		return nil, "", errors.New("api down")
+	}
+	r.read = true
+	return r.SecretStore.Get(ctx, sub)
+}
+
 type landsThenConflicts struct{ store.SecretStore }
 
 func (l landsThenConflicts) Put(ctx context.Context, rec *model.OwnerRecord, v string) (string, error) {
@@ -603,6 +648,7 @@ func TestUnreadableRecordAudited(t *testing.T) {
 	}{
 		{"write under a damaged data key", corrupt, upsert, "decrypt_failed sub-alice s"},
 		{"write, other owner", nil, upsert, "decrypt_failed sub-alice owner_mismatch"},
+		{"write, other schema", func(r *model.OwnerRecord) { r.SchemaVersion = 9 }, upsert, "decrypt_failed sub-alice invalid_record"},
 		{"delete, other owner", nil, func(e *env) error { return e.svc.Delete(ctx, alice, "s") }, "decrypt_failed sub-alice owner_mismatch"},
 		{"list, other owner", nil, func(e *env) error { _, err := e.svc.ListForOwner(ctx, alice); return err }, "decrypt_failed sub-alice owner_mismatch"},
 	}
@@ -624,18 +670,27 @@ func TestUnreadableRecordAudited(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			before := e.record(t, alice.Sub)
+			before := e.raw(t, alice.Sub)
 			if err := tt.do(e); !errors.Is(err, crypto.ErrDecrypt) {
 				t.Errorf("err = %v, want ErrDecrypt", err)
 			}
 			if len(e.audit.keys) != 1 || e.audit.keys[0] != tt.want {
 				t.Errorf("key events %q, want %q", e.audit.keys, tt.want)
 			}
-			if !reflect.DeepEqual(before, e.record(t, alice.Sub)) {
+			if !bytes.Equal(before, e.raw(t, alice.Sub)) {
 				t.Error("record changed")
 			}
 		})
 	}
+}
+
+func (e *env) raw(t *testing.T, sub string) []byte {
+	t.Helper()
+	s, err := e.cs.CoreV1().Secrets(ns).Get(context.Background(), model.SecretName(sub), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s.Data["record.json"]
 }
 
 type mismatched struct{ store.SecretStore }

@@ -305,7 +305,7 @@ func (k *KubernetesKEK) refresh(ctx context.Context) {
 		trace.SpanFromContext(ctx).RecordError(err)
 		k.mu.Lock()
 		if k.checked.Equal(now) { // no other read has succeeded since
-			k.checked = now.Add(refreshTimeout - cacheMaxAge)
+			k.checked = k.Now().Add(refreshTimeout - cacheMaxAge)
 		}
 		k.mu.Unlock()
 	}

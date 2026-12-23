@@ -92,10 +92,10 @@ func (s *KubernetesSecretStore) Get(ctx context.Context, ownerSub string) (*mode
 func decodeRecord(sec *corev1.Secret) (*model.OwnerRecord, error) {
 	var rec model.OwnerRecord
 	if err := json.Unmarshal(sec.Data[recordKey], &rec); err != nil {
-		return nil, fmt.Errorf("decode record: invalid %s", recordKey)
+		return nil, fmt.Errorf("%w: cannot decode %s", ErrUnreadable, recordKey)
 	}
 	if rec.SchemaVersion != 1 {
-		return nil, fmt.Errorf("unsupported record schemaVersion %d", rec.SchemaVersion)
+		return nil, fmt.Errorf("%w: unsupported record schemaVersion %d", ErrUnreadable, rec.SchemaVersion)
 	}
 	return &rec, nil
 }
