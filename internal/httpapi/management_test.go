@@ -26,6 +26,12 @@ import (
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	"github.com/nebari-dev/nebari-user-secrets/internal/service"
 	"github.com/nebari-dev/nebari-user-secrets/internal/store"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/embedded"
+	"go.opentelemetry.io/otel/trace/noop"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -149,6 +155,13 @@ func TestRoutes(t *testing.T) {
 		{name: "put trailing object spaced", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{} {}`, wantStatus: 400, wantErr: "invalid_request"},
 		{name: "put trailing brace", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{} }`, wantStatus: 400, wantErr: "invalid_request"},
 		{name: "put trailing bracket", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{}]`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put null body", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `null`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put array body", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `[]`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put repeated value", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"value_b64":"aGk=","value_b64":null}`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put value in the wrong case", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"VALUE_B64":"aGk="}`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put look-alike letter", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"deſcription":"d"}`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put repeated binding field", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"bindings":[{"app":"notebook","app":"other","env":"X"}]}`, wantStatus: 400, wantErr: "invalid_request"},
+		{name: "put binding field in the wrong case", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"bindings":[{"APP":"notebook","env":"X"}]}`, wantStatus: 400, wantErr: "invalid_request"},
 		{name: "put empty value rejected", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"value_b64":""}`, wantStatus: 400, wantErr: "invalid_value"},
 		{name: "put null value keeps", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: `{"value_b64":null}`, wantStatus: 200},
 		{name: "delete ok", method: "DELETE", path: "/api/v1/secrets/a", authz: good, wantStatus: 204},
@@ -175,6 +188,7 @@ func TestRoutes(t *testing.T) {
 		{name: "wrapped invalid_name", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: fmt.Errorf("ctx: %w", service.ErrInvalidName), wantStatus: 400, wantErr: "invalid_name"},
 		{name: "not_found delete", method: "DELETE", path: "/api/v1/secrets/a", authz: good, svcErr: service.ErrNotFound, wantStatus: 404, wantErr: "not_found"},
 		{name: "env_conflict", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: service.ErrEnvConflict, wantStatus: 409, wantErr: "env_conflict"},
+		{name: "decrypt_failed", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: fmt.Errorf("x: %w", crypto.ErrDecrypt), wantStatus: 500, wantErr: "decrypt_failed"},
 		{name: "kek_unavailable", method: "GET", path: "/api/v1/secrets", authz: good, svcErr: fmt.Errorf("x: %w", crypto.ErrKEKUnavailable), wantStatus: 503, wantErr: "kek_unavailable"},
 		{name: "kubernetes_unavailable", method: "GET", path: "/api/v1/secrets", authz: good, svcErr: errors.New("boom"), wantStatus: 503, wantErr: "kubernetes_unavailable"},
 		{name: "kubernetes_unavailable put", method: "PUT", path: "/api/v1/secrets/a", authz: good, body: put, svcErr: errors.New("boom"), wantStatus: 503, wantErr: "kubernetes_unavailable"},
@@ -438,10 +452,78 @@ type nopAudit struct{ audit.AuditSink }
 
 func (nopAudit) SecretWrite(context.Context, string, string, string, string) {}
 
+// spanText is a TracerProvider that keeps everything put on a span as text.
+type spanText struct {
+	embedded.TracerProvider
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+type (
+	textTracer struct {
+		embedded.Tracer
+		p *spanText
+	}
+	textSpan struct {
+		noop.Span
+		p *spanText
+	}
+)
+
+// recordSpans makes a spanText the global provider for the test.
+func recordSpans(t *testing.T) *spanText {
+	p, prev := &spanText{}, otel.GetTracerProvider()
+	otel.SetTracerProvider(p)
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+	return p
+}
+
+func (p *spanText) add(v ...any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fmt.Fprintln(&p.b, v...)
+}
+
+func (p *spanText) String() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.b.String()
+}
+
+func (p *spanText) attrs(kvs []attribute.KeyValue) {
+	for _, kv := range kvs {
+		p.add(kv.Key, kv.Value.Emit())
+	}
+}
+
+func (p *spanText) Tracer(string, ...trace.TracerOption) trace.Tracer { return textTracer{p: p} }
+
+func (t textTracer) Start(ctx context.Context, name string, o ...trace.SpanStartOption) (context.Context, trace.Span) {
+	t.p.add(name)
+	c := trace.NewSpanStartConfig(o...)
+	t.p.attrs(c.Attributes())
+	s := textSpan{p: t.p}
+	return trace.ContextWithSpan(ctx, s), s
+}
+
+func (s textSpan) SetName(n string)                       { s.p.add(n) }
+func (s textSpan) SetStatus(_ codes.Code, d string)       { s.p.add(d) }
+func (s textSpan) SetAttributes(kv ...attribute.KeyValue) { s.p.attrs(kv) }
+func (s textSpan) RecordError(err error, o ...trace.EventOption) {
+	s.AddEvent(err.Error(), o...)
+}
+func (s textSpan) AddEvent(n string, o ...trace.EventOption) {
+	s.p.add(n)
+	c := trace.NewEventConfig(o...)
+	s.p.attrs(c.Attributes())
+}
+
 // TestValueNeverReturned is journey 2: the real service, store and sealer sit
 // behind the handler, and no response body contains the value or its base64.
+// Neither does a log line or a trace, which also covers every error's text.
 func TestValueNeverReturned(t *testing.T) {
 	const value = "zq-unique-value-91"
+	spans := recordSpans(t)
 	b64 := base64.StdEncoding.EncodeToString([]byte(value))
 	cs := fake.NewClientset()
 	bumpVersions(cs)
@@ -473,6 +555,7 @@ func TestValueNeverReturned(t *testing.T) {
 		{"error: unauthenticated", "PUT", "/api/v1/secrets/tok", `{"value_b64":"` + b64 + `"}`, 401},
 		{"error: too large", "PUT", "/api/v1/secrets/tok2", `{"value_b64":"` + b64 + `","description":"` + strings.Repeat("a", 70000) + `"}`, 413},
 		{"error: kubernetes unavailable", "PUT", "/api/v1/secrets/" + failName, `{"value_b64":"` + b64 + `"}`, 503},
+		{"error: value over the limit", "PUT", "/api/v1/secrets/tok2", `{"value_b64":"` + base64.StdEncoding.EncodeToString([]byte(strings.Repeat(value, 2000))) + `"}`, 400},
 		{"error: empty value", "PUT", "/api/v1/secrets/tok2", `{"value_b64":""}`, 400},
 		{"delete", "DELETE", "/api/v1/secrets/tok", "", 204},
 		{"delete again", "DELETE", "/api/v1/secrets/tok", "", 404},
@@ -501,9 +584,17 @@ func TestValueNeverReturned(t *testing.T) {
 		if strings.Contains(logs.String(), secret) {
 			t.Errorf("log output contains %q", secret)
 		}
+		if strings.Contains(spans.String(), secret) {
+			t.Errorf("a span contains %q", secret)
+		}
 	}
 	if logs.Len() == 0 {
 		t.Error("no log output captured")
+	}
+	for _, want := range []string{"service.SecretService.Upsert", "http.route", "limit_exceeded"} {
+		if !strings.Contains(spans.String(), want) {
+			t.Errorf("spans were not captured: no %q", want)
+		}
 	}
 }
 

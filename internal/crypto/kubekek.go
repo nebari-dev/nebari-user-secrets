@@ -3,6 +3,7 @@ package crypto
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -24,6 +25,14 @@ const (
 	kekRecordLabel = "nebari.dev/user-secrets-record"
 	kekIDFormat    = "20060102T150405Z"
 	kekConflictTry = 5
+
+	// retireWait is how long the current primary must have been in place before
+	// another master key may be retired. A write that wrapped a new data key
+	// under the previous primary has finished long before.
+	retireWait = 5 * time.Minute
+
+	// cacheMaxAge bounds how long a process trusts a key after it was retired.
+	cacheMaxAge = time.Minute
 )
 
 // RecordLister reports whether any owner record exists.
@@ -45,16 +54,20 @@ type KubernetesKEK struct {
 	records   RecordLister
 	audit     KeyAuditor
 
+	// Now is the clock for new ids and for the wait before Retire; tests set it.
+	Now func() time.Time
+
 	mu      sync.RWMutex
 	keys    map[string][]byte
 	primary string
+	checked time.Time // when the cache was last read, or a refresh last tried
 }
 
 var _ KeyEncryptionKey = (*KubernetesKEK)(nil)
 
 // NewKubernetesKEK returns a KubernetesKEK. Call Bootstrap before use.
 func NewKubernetesKEK(c kubernetes.Interface, namespace string, records RecordLister, audit KeyAuditor) *KubernetesKEK {
-	return &KubernetesKEK{c: c, namespace: namespace, records: records, audit: audit}
+	return &KubernetesKEK{c: c, namespace: namespace, records: records, audit: audit, Now: time.Now}
 }
 
 func kekSpan(ctx context.Context, method string) (context.Context, trace.Span) {
@@ -99,7 +112,7 @@ func (k *KubernetesKEK) install(s *corev1.Secret) (map[string][]byte, string, er
 		return nil, "", err
 	}
 	k.mu.Lock()
-	k.keys, k.primary = keys, primary
+	k.keys, k.primary, k.checked = keys, primary, k.Now()
 	k.mu.Unlock()
 	return keys, primary, nil
 }
@@ -121,10 +134,10 @@ func newKEKKey() ([]byte, error) {
 	return b, nil
 }
 
-// freshID returns an id for now that is not in taken: "k" + UTC timestamp,
+// freshID returns an id for time now that is not in taken: "k" + UTC timestamp,
 // with -2, -3 ... appended on a same-second collision.
-func freshID(taken map[string][]byte) string {
-	base := "k" + time.Now().UTC().Format(kekIDFormat)
+func freshID(now time.Time, taken map[string][]byte) string {
+	base := "k" + now.UTC().Format(kekIDFormat)
 	id := base
 	for n := 2; ; n++ {
 		if _, ok := taken[id]; !ok && id != kekPrimaryKey {
@@ -178,7 +191,7 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return k.failBootstrap(ctx, span, unavailable("rand_failed"))
 	}
-	id := freshID(nil)
+	id := freshID(k.Now(), nil)
 	_, err = secrets.Create(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kekSecretName,
@@ -191,7 +204,7 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 	switch {
 	case err == nil:
 		k.mu.Lock()
-		k.keys, k.primary = map[string][]byte{id: key}, id
+		k.keys, k.primary, k.checked = map[string][]byte{id: key}, id, k.Now()
 		k.mu.Unlock()
 		k.audit.KeyEvent(ctx, "kek_created", "", "", id)
 		return nil
@@ -267,11 +280,30 @@ func (k *KubernetesKEK) lookup(id string) ([]byte, bool) {
 	return key, ok
 }
 
+// refresh re-reads the Secret when the cache is older than cacheMaxAge, so a
+// retired key stops opening records here too. If the read fails the cache stays:
+// values must keep opening while the Secret or the Kubernetes API is away.
+func (k *KubernetesKEK) refresh(ctx context.Context) {
+	now := k.Now()
+	k.mu.Lock()
+	stale := k.primary != "" && now.Sub(k.checked) >= cacheMaxAge
+	if stale {
+		k.checked = now
+	}
+	k.mu.Unlock()
+	if stale {
+		if _, _, err := k.load(ctx); err != nil {
+			trace.SpanFromContext(ctx).RecordError(err)
+		}
+	}
+}
+
 // Unwrap unwraps w under the key named by w.KEKID. An id not held triggers one
 // re-read of the Secret; if still absent it returns ErrKEKUnavailable.
 func (k *KubernetesKEK) Unwrap(ctx context.Context, w model.WrappedKey, ownerSub string) ([]byte, error) {
 	ctx, span := kekSpan(ctx, "Unwrap")
 	defer span.End()
+	k.refresh(ctx)
 	key, ok := k.lookup(w.KEKID)
 	if !ok {
 		keys, _, err := k.load(ctx)
@@ -337,7 +369,7 @@ func (k *KubernetesKEK) AddKey(ctx context.Context) (string, error) {
 		for n := range s.Data {
 			taken[n] = nil
 		}
-		id = freshID(taken)
+		id = freshID(k.Now(), taken)
 		s.Data[id] = key
 		s.Data[kekPrimaryKey] = []byte(id)
 		return nil
@@ -349,13 +381,35 @@ func (k *KubernetesKEK) AddKey(ctx context.Context) (string, error) {
 	return id, nil
 }
 
+// settled returns an error unless primary was created at least retireWait ago,
+// going by the time in its id. An id that names no time is refused.
+func (k *KubernetesKEK) settled(primary string) error {
+	stamp, _, _ := strings.Cut(strings.TrimPrefix(primary, "k"), "-")
+	created, err := time.Parse(kekIDFormat, stamp)
+	if err != nil {
+		return fmt.Errorf("primary master key %q does not name its creation time: run rotate-kek first", primary)
+	}
+	if ready := created.Add(retireWait); k.Now().Before(ready) {
+		return fmt.Errorf("master key %s became primary less than %s ago: retry after %s", primary, retireWait, ready.Format(time.RFC3339))
+	}
+	return nil
+}
+
 // Retire removes master key id. It refuses the primary and any id that
 // inUse reports records for. A write that wrapped its data key under id before
-// a rotation and lands after the count would be lost, so retire only once
-// requests in flight during the rotation have finished.
+// a rotation and is stored after the count would be lost for good, so it also
+// refuses until the primary is settled, and if the primary changes meanwhile.
 func (k *KubernetesKEK) Retire(ctx context.Context, id string, inUse func(ctx context.Context) (map[string]int, error)) error {
 	ctx, span := kekSpan(ctx, "Retire")
 	defer span.End()
+	primary, _, err := k.livePrimary(ctx)
+	if err == nil && id != primary {
+		err = k.settled(primary)
+	}
+	if err != nil {
+		span.RecordError(err)
+		return err
+	}
 	counts, err := inUse(ctx)
 	if err != nil {
 		span.RecordError(err)
@@ -369,6 +423,9 @@ func (k *KubernetesKEK) Retire(ctx context.Context, id string, inUse func(ctx co
 	err = k.update(ctx, func(s *corev1.Secret) error {
 		if id == kekPrimaryKey || string(s.Data[kekPrimaryKey]) == id {
 			return fmt.Errorf("master key %s is primary", id)
+		}
+		if string(s.Data[kekPrimaryKey]) != primary {
+			return errors.New("primary changed concurrently")
 		}
 		if _, ok := s.Data[id]; !ok {
 			return fmt.Errorf("master key %s not found", id)

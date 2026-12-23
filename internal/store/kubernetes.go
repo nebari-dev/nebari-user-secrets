@@ -3,7 +3,10 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -134,7 +137,11 @@ func (s *KubernetesSecretStore) Put(ctx context.Context, rec *model.OwnerRecord,
 		return "", ErrConflict
 	case err != nil:
 		sp.RecordError(err)
-		return "", fmt.Errorf("write record: %w", err)
+		var refused apierrors.APIStatus
+		if errors.As(err, &refused) && refused.Status().Code/100 == 4 {
+			return "", fmt.Errorf("write record: %w", err)
+		}
+		return "", fmt.Errorf("write record: %w: %w", ErrUnconfirmed, err)
 	}
 	return out.ResourceVersion, nil
 }
@@ -242,20 +249,29 @@ func (s *KubernetesSecretStore) Deliveries(ctx context.Context, ownerSub string)
 	return list, nil
 }
 
+var recordNameRE = regexp.MustCompile(`^us-[0-9a-f]{32}$`)
+
+// isRecord reports whether sec is an owner record, by its label or its name. Get
+// finds records by name alone, so one that lost its label, for example in a
+// restore, is still in use and must not be missed.
+func isRecord(sec corev1.Secret) bool {
+	return sec.Labels[recordLabel] == "owner" || recordNameRE.MatchString(sec.Name)
+}
+
 // AnyRecords reports whether at least one owner record exists.
 func (s *KubernetesSecretStore) AnyRecords(ctx context.Context) (bool, error) {
 	ctx, sp := span(ctx, "AnyRecords")
 	defer sp.End()
-	opts := metav1.ListOptions{LabelSelector: recordLabel + "=owner", Limit: 1}
+	opts := metav1.ListOptions{Limit: 100}
 	for {
 		l, err := s.secrets().List(ctx, opts)
 		if err != nil {
 			sp.RecordError(err)
 			return false, fmt.Errorf("list records: %w", err)
 		}
-		// A limited, filtered list may return an empty page with a continue
-		// token, so only an empty token means there are no records.
-		if len(l.Items) > 0 {
+		// Only an empty continue token means there are no records: a page may
+		// hold none, or be empty, with more to come.
+		if slices.ContainsFunc(l.Items, isRecord) {
 			return true, nil
 		}
 		if l.Continue == "" {
@@ -270,7 +286,7 @@ func (s *KubernetesSecretStore) ListOwners(ctx context.Context) ([]string, error
 	ctx, sp := span(ctx, "ListOwners")
 	defer sp.End()
 	var subs []string
-	opts := metav1.ListOptions{LabelSelector: recordLabel + "=owner", Limit: 100}
+	opts := metav1.ListOptions{Limit: 100}
 	for {
 		l, err := s.secrets().List(ctx, opts)
 		if err != nil {
@@ -278,6 +294,9 @@ func (s *KubernetesSecretStore) ListOwners(ctx context.Context) ([]string, error
 			return nil, fmt.Errorf("list records: %w", err)
 		}
 		for i := range l.Items {
+			if !isRecord(l.Items[i]) {
+				continue
+			}
 			rec, err := decodeRecord(&l.Items[i])
 			if err != nil {
 				err = fmt.Errorf("%s: %w", l.Items[i].Name, err)

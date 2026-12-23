@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,13 +33,18 @@ type writeEvent struct{ owner, actor, secret, action string }
 type fakeAudit struct {
 	mu     sync.Mutex
 	events []writeEvent
+	keys   []string // "<event> <owner> <detail>"
 }
 
 func (f *fakeAudit) SecretRead(context.Context, string, string, string, model.PodClaim, model.GuardMode) {
 }
 func (f *fakeAudit) ResolveDenied(context.Context, model.PodIdentity, string) {}
 func (f *fakeAudit) GuardChanged(context.Context, string, string, string)     {}
-func (f *fakeAudit) KeyEvent(context.Context, string, string, string, string) {}
+func (f *fakeAudit) KeyEvent(_ context.Context, event, owner, _, detail string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.keys = append(f.keys, event+" "+owner+" "+detail)
+}
 func (f *fakeAudit) SecretWrite(_ context.Context, owner, actor, secret, action string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -406,6 +412,70 @@ func TestSecretWriteAudited(t *testing.T) {
 	}
 }
 
+// Dropping the connection must not hide a write: it completes and is audited, and
+// one whose answer is lost is audited as unconfirmed.
+func TestWriteAuditedWhenCallerLeaves(t *testing.T) {
+	put := func(ctx context.Context, e *env, in UpsertInput) error {
+		_, _, err := e.svc.Upsert(ctx, alice, in)
+		return err
+	}
+	tests := []struct {
+		name string
+		seed bool
+		lost bool // the store saves the record but its answer is lost
+		do   func(context.Context, *env) error
+		want string
+	}{
+		{"create", false, false, func(c context.Context, e *env) error { return put(c, e, UpsertInput{Name: "s", Value: []byte("v")}) }, "create"},
+		{"delete", true, false, func(c context.Context, e *env) error { return e.svc.Delete(c, alice, "s") }, "delete"},
+		{"create, answer lost", false, true, func(c context.Context, e *env) error { return put(c, e, UpsertInput{Name: "s", Value: []byte("v")}) }, "create_unconfirmed"},
+		{"rotate, answer lost", true, true, func(c context.Context, e *env) error { return put(c, e, UpsertInput{Name: "s", Value: []byte("w")}) }, "rotate_unconfirmed"},
+		{"update, answer lost", true, true, func(c context.Context, e *env) error { return put(c, e, UpsertInput{Name: "s"}) }, "update_unconfirmed"},
+		{"delete, answer lost", true, true, func(c context.Context, e *env) error { return e.svc.Delete(c, alice, "s") }, "delete_unconfirmed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			if tt.seed {
+				if err := put(context.Background(), e, UpsertInput{Name: "s", Value: []byte("v")}); err != nil {
+					t.Fatal(err)
+				}
+				e.audit.events = nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			e.svc.store = leavingCaller{SecretStore: e.st, cancel: cancel, lost: tt.lost}
+			if err := tt.do(ctx, e); (err != nil) != tt.lost {
+				t.Fatalf("err = %v, want error %v", err, tt.lost)
+			}
+			if want := (writeEvent{alice.Sub, alice.Sub, "s", tt.want}); len(e.audit.events) != 1 || e.audit.events[0] != want {
+				t.Fatalf("events %+v, want %+v", e.audit.events, want)
+			}
+		})
+	}
+}
+
+// leavingCaller cancels the caller's context as a write starts.
+type leavingCaller struct {
+	store.SecretStore
+	cancel context.CancelFunc
+	lost   bool
+}
+
+func (l leavingCaller) Put(ctx context.Context, rec *model.OwnerRecord, v string) (string, error) {
+	l.cancel()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return "", errors.New("write has no time limit")
+	}
+	v, err := l.SecretStore.Put(ctx, rec, v)
+	if err == nil && l.lost {
+		return "", fmt.Errorf("%w: EOF", store.ErrUnconfirmed)
+	}
+	return v, err
+}
+
 func TestDelete(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -483,6 +553,64 @@ func TestKEKUnavailablePassesThrough(t *testing.T) {
 	if !errors.Is(err, crypto.ErrKEKUnavailable) {
 		t.Fatalf("err %v", err)
 	}
+}
+
+// A damaged or tampered record is not a passing outage: it gets its own error
+// and an audit line, and is never written over.
+func TestUnreadableRecordAudited(t *testing.T) {
+	ctx := context.Background()
+	corrupt := func(r *model.OwnerRecord) { r.DataKey.Ciphertext[0] ^= 1 }
+	upsert := func(e *env) error {
+		_, _, err := e.svc.Upsert(ctx, alice, UpsertInput{Name: "s", Value: []byte("new")})
+		return err
+	}
+	tests := []struct {
+		name   string
+		change func(*model.OwnerRecord) // nil: the store reports an owner mismatch
+		do     func(*env) error
+		want   string
+	}{
+		{"write under a damaged data key", corrupt, upsert, "decrypt_failed sub-alice s"},
+		{"write, other owner", nil, upsert, "decrypt_failed sub-alice owner_mismatch"},
+		{"delete, other owner", nil, func(e *env) error { return e.svc.Delete(ctx, alice, "s") }, "decrypt_failed sub-alice owner_mismatch"},
+		{"list, other owner", nil, func(e *env) error { _, err := e.svc.ListForOwner(ctx, alice); return err }, "decrypt_failed sub-alice owner_mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			if _, _, err := e.svc.Upsert(ctx, alice, UpsertInput{Name: "s", Value: []byte("v")}); err != nil {
+				t.Fatal(err)
+			}
+			if tt.change == nil {
+				e.svc.store = mismatched{e.st}
+			} else {
+				rec, v, err := e.st.Get(ctx, alice.Sub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tt.change(rec)
+				if _, err := e.st.Put(ctx, rec, v); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := e.record(t, alice.Sub)
+			if err := tt.do(e); !errors.Is(err, crypto.ErrDecrypt) {
+				t.Errorf("err = %v, want ErrDecrypt", err)
+			}
+			if len(e.audit.keys) != 1 || e.audit.keys[0] != tt.want {
+				t.Errorf("key events %q, want %q", e.audit.keys, tt.want)
+			}
+			if !reflect.DeepEqual(before, e.record(t, alice.Sub)) {
+				t.Error("record changed")
+			}
+		})
+	}
+}
+
+type mismatched struct{ store.SecretStore }
+
+func (mismatched) Get(context.Context, string) (*model.OwnerRecord, string, error) {
+	return nil, "", store.ErrOwnerMismatch
 }
 
 type failingSealer struct{ Sealer }

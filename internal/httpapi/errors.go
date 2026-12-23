@@ -42,6 +42,7 @@ var serviceErrors = []struct {
 	{service.ErrValueRequired, http.StatusBadRequest, "value_required"},
 	{service.ErrNotFound, http.StatusNotFound, "not_found"},
 	{service.ErrEnvConflict, http.StatusConflict, "env_conflict"},
+	{crypto.ErrDecrypt, http.StatusInternalServerError, "decrypt_failed"},
 	{crypto.ErrKEKUnavailable, http.StatusServiceUnavailable, "kek_unavailable"},
 }
 

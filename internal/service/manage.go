@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/nebari-dev/nebari-user-secrets/internal/crypto"
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	"github.com/nebari-dev/nebari-user-secrets/internal/store"
 	"go.opentelemetry.io/otel"
@@ -17,6 +19,7 @@ import (
 const (
 	maxAttempts  = 5
 	deliveryRoot = "/var/run/nebari/secrets/"
+	putTimeout   = 10 * time.Second
 )
 
 // UpsertInput describes a create, rotate or rebind. A nil Value keeps the
@@ -42,6 +45,30 @@ func viewOf(e model.SecretEntry) model.SecretSummary {
 	return model.SecretSummary{Name: e.Name, Description: e.Description, Bindings: bs, UpdatedAt: e.UpdatedAt}
 }
 
+// checkOpened turns err into crypto.ErrDecrypt, with a decrypt_failed event, when
+// owner's record does not open or names another owner: it was tampered with or
+// damaged, and retrying cannot help.
+func (s *SecretService) checkOpened(ctx context.Context, owner, secret string, err error) error {
+	switch {
+	case errors.Is(err, store.ErrOwnerMismatch):
+		s.audit.KeyEvent(ctx, "decrypt_failed", owner, "", "owner_mismatch")
+	case errors.Is(err, crypto.ErrDecrypt):
+		s.audit.KeyEvent(ctx, "decrypt_failed", owner, "", secret)
+	default:
+		return err
+	}
+	return crypto.ErrDecrypt
+}
+
+// put stores rec even if the caller goes away meanwhile, so that whoever drops the
+// connection cannot make a write that lands go without its audit line.
+func (s *SecretService) put(ctx context.Context, rec *model.OwnerRecord, version string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), putTimeout)
+	defer cancel()
+	_, err := s.store.Put(ctx, rec, version)
+	return err
+}
+
 func encodedSize(rec *model.OwnerRecord) (int, error) {
 	b, err := json.Marshal(rec)
 	if err != nil {
@@ -62,6 +89,7 @@ func (s *SecretService) ListForOwner(ctx context.Context, u model.Principal) (mo
 		return view, nil
 	}
 	if err != nil {
+		err = s.checkOpened(ctx, u.Sub, "", err)
 		sp.RecordError(err)
 		return model.OwnerView{}, err
 	}
@@ -127,16 +155,20 @@ func (s *SecretService) Upsert(ctx context.Context, u model.Principal, in Upsert
 		if errors.Is(err, store.ErrConflict) {
 			continue
 		}
-		if err != nil {
-			sp.RecordError(err)
-			return model.SecretSummary{}, false, err
-		}
 		action := "update"
 		switch {
 		case created:
 			action = "create"
 		case rotated:
 			action = "rotate"
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrUnconfirmed) {
+				s.audit.SecretWrite(ctx, u.Sub, u.Sub, in.Name, action+"_unconfirmed")
+			}
+			err = s.checkOpened(ctx, u.Sub, in.Name, err)
+			sp.RecordError(err)
+			return model.SecretSummary{}, false, err
 		}
 		s.audit.SecretWrite(ctx, u.Sub, u.Sub, in.Name, action)
 		return sum, created, nil
@@ -208,11 +240,11 @@ func (s *SecretService) upsertOnce(ctx context.Context, u model.Principal, in Up
 	if size > s.limits.MaxRecordBytes {
 		return sum, false, false, fmt.Errorf("%w: stored secrets would exceed %d bytes", ErrLimitExceeded, s.limits.MaxRecordBytes)
 	}
-	if _, err := s.store.Put(ctx, rec, version); err != nil {
+	if err := s.put(ctx, rec, version); err != nil {
 		if errors.Is(err, store.ErrRecordTooLarge) {
 			return sum, false, false, fmt.Errorf("%w: %v", ErrLimitExceeded, err)
 		}
-		return sum, false, false, err
+		return sum, created, rotated, err
 	}
 	return viewOf(entry), created, rotated, nil
 }
@@ -228,6 +260,10 @@ func (s *SecretService) Delete(ctx context.Context, u model.Principal, name stri
 			continue
 		}
 		if err != nil {
+			if errors.Is(err, store.ErrUnconfirmed) {
+				s.audit.SecretWrite(ctx, u.Sub, u.Sub, name, "delete_unconfirmed")
+			}
+			err = s.checkOpened(ctx, u.Sub, name, err)
 			sp.RecordError(err)
 			return err
 		}
@@ -252,6 +288,5 @@ func (s *SecretService) deleteOnce(ctx context.Context, u model.Principal, name 
 		return ErrNotFound
 	}
 	rec.Secrets = slices.Delete(rec.Secrets, idx, idx+1)
-	_, err = s.store.Put(ctx, rec, version)
-	return err
+	return s.put(ctx, rec, version)
 }

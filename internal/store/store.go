@@ -15,6 +15,9 @@ var (
 	// ErrConflict is returned when a write lost an optimistic-concurrency race,
 	// or a create found the record already present.
 	ErrConflict = errors.New("conflict")
+	// ErrUnconfirmed is returned by Put when the write may or may not have been
+	// stored, for example when the answer was lost.
+	ErrUnconfirmed = errors.New("write_unconfirmed")
 	// ErrOwnerMismatch is returned when the record stored under a sub's Secret
 	// name names a different owner.
 	ErrOwnerMismatch = errors.New("owner_mismatch")

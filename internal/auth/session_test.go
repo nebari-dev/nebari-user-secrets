@@ -121,6 +121,8 @@ func TestVerify(t *testing.T) {
 		{"issuer not listed", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["iss"] = "https://evil.example.com/realms/nebari" })), model.Principal{}, true, nil},
 		{"issuer prefix of listed", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["iss"] = issPublic + "/" })), model.Principal{}, true, nil},
 		{"alg HS256", hs, model.Principal{}, true, nil},
+		{"alg RS512, trusted key", sign(t, jose.RS512, key, "k1", baseClaims()), model.Principal{}, true, nil},
+		{"alg PS256, trusted key", sign(t, jose.PS256, key, "k1", baseClaims()), model.Principal{}, true, nil},
 		{"alg none", noneTok, model.Principal{}, true, nil},
 		{"missing sub", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { delete(m, "sub") })), model.Principal{}, true, nil},
 		{"empty sub", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["sub"] = "" })), model.Principal{}, true, nil},

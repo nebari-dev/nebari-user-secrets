@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -316,6 +317,33 @@ func TestListOwners(t *testing.T) {
 	}
 }
 
+// Put tells a refused write from one that may have been stored.
+func TestPutUnconfirmed(t *testing.T) {
+	gr := schema.GroupResource{Resource: "secrets"}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"answer lost", errors.New("EOF"), true},
+		{"timed out", context.DeadlineExceeded, true},
+		{"server timeout", apierrors.NewTimeoutError("t", 1), true},
+		{"internal error", apierrors.NewInternalError(errors.New("x")), true},
+		{"forbidden", apierrors.NewForbidden(gr, "x", errors.New("no")), false},
+		{"throttled", apierrors.NewTooManyRequests("t", 1), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, cs, _ := newStore(t)
+			cs.PrependReactor("create", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, tt.err })
+			_, err := s.Put(context.Background(), rec("alice"), "")
+			if err == nil || errors.Is(err, ErrUnconfirmed) != tt.want {
+				t.Fatalf("err = %v, want unconfirmed %v", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestDelete(t *testing.T) {
 	ctx := context.Background()
 	s, cs, clk := newStore(t)
@@ -365,6 +393,9 @@ func recordSecret(t *testing.T, sub string) corev1.Secret {
 func TestListingNeverMissesRecords(t *testing.T) {
 	a, b := recordSecret(t, "a"), recordSecret(t, "b")
 	bad := corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "us-bad", Namespace: ns, Labels: map[string]string{recordLabel: "owner"}}, Data: map[string][]byte{recordKey: []byte("{")}}
+	unlabelled := recordSecret(t, "c")
+	unlabelled.Labels = nil
+	other := corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "us-east-tls", Namespace: ns}}
 	tests := []struct {
 		name       string
 		pages      [][]corev1.Secret
@@ -379,6 +410,8 @@ func TestListingNeverMissesRecords(t *testing.T) {
 		{name: "two pages", pages: [][]corev1.Secret{{b}, {a}}, wantAny: true, wantOwners: "a,b"},
 		{name: "only empty pages", pages: [][]corev1.Secret{nil, nil}},
 		{name: "undecodable record is named", pages: [][]corev1.Secret{{a, bad}}, wantAny: true, wantErr: "us-bad"},
+		{name: "record that lost its label", pages: [][]corev1.Secret{{other}, {unlabelled}}, wantAny: true, wantOwners: "c"},
+		{name: "other Secrets are not records", pages: [][]corev1.Secret{{other}}},
 		{name: "list error", listErr: errors.New("boom"), wantAnyErr: true, wantErr: "list records"},
 	}
 	for _, tt := range tests {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	corev1 "k8s.io/api/core/v1"
@@ -281,6 +282,59 @@ func TestRetireRefusesPrimary(t *testing.T) {
 	}
 }
 
+// settledID is a primary that has been in place long enough to retire another.
+const settledID = "k20260101T000000Z"
+
+// Retiring too soon after a rotation could delete the key of a write in flight.
+func TestRetireWaitsForPrimaryToSettle(t *testing.T) {
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		primary string
+		now     time.Time
+		rotate  bool // another process rotates while records are counted
+		wantErr string
+	}{
+		{name: "just rotated", primary: settledID, now: created, wantErr: "retry after 2026-01-01T00:05:00Z"},
+		{name: "just before the wait ends", primary: settledID, now: created.Add(retireWait - time.Second), wantErr: "retry after"},
+		{name: "wait over", primary: settledID, now: created.Add(retireWait)},
+		{name: "same-second id", primary: settledID + "-2", now: created.Add(retireWait)},
+		{name: "same-second id, just rotated", primary: settledID + "-2", now: created, wantErr: "retry after"},
+		{name: "clock behind the id", primary: settledID, now: created.Add(-time.Hour), wantErr: "retry after"},
+		{name: "id without a time", primary: "custom", now: created.Add(time.Hour), wantErr: "run rotate-kek first"},
+		{name: "rotated during the count", primary: settledID, now: created.Add(time.Hour), rotate: true, wantErr: "changed concurrently"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cs := fake.NewClientset(kekSecret(tc.primary, map[string][]byte{"ka": key32(1), tc.primary: key32(2)}))
+			au := &fakeAudit{}
+			k := NewKubernetesKEK(cs, "ns", fakeLister{}, au)
+			k.Now = func() time.Time { return tc.now }
+			if err := k.Bootstrap(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err := k.Retire(ctx, "ka", func(ctx context.Context) (map[string]int, error) {
+				if tc.rotate {
+					_, err := k.AddKey(ctx)
+					return nil, err
+				}
+				return nil, nil
+			})
+			if (err == nil) != (tc.wantErr == "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			s, _ := cs.CoreV1().Secrets("ns").Get(ctx, kekSecretName, metav1.GetOptions{})
+			if _, held := s.Data["ka"]; held != (err != nil) {
+				t.Errorf("old key held = %v after err %v", held, err)
+			}
+			if retired := len(au.events) == 1; retired != (err == nil) {
+				t.Errorf("events %v after err %v", au.events, err)
+			}
+		})
+	}
+}
+
 func TestRetireRefusesInUse(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -297,7 +351,7 @@ func TestRetireRefusesInUse(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cs := fake.NewClientset(kekSecret("kb", map[string][]byte{"ka": key32(1), "kb": key32(2)}))
+			cs := fake.NewClientset(kekSecret(settledID, map[string][]byte{"ka": key32(1), settledID: key32(2)}))
 			au := &fakeAudit{}
 			k := NewKubernetesKEK(cs, "ns", fakeLister{}, au)
 			ctx := context.Background()
@@ -317,6 +371,54 @@ func TestRetireRefusesInUse(t *testing.T) {
 			}
 			if !tc.removed && len(au.events) != 0 {
 				t.Fatalf("events %v", au.events)
+			}
+		})
+	}
+}
+
+// A record wrapped under a retired key may be an attacker's, who holds the leaked
+// key: every replica must stop opening it, not only the one that retired it.
+func TestRetiredKeyStopsOpening(t *testing.T) {
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name    string
+		age     time.Duration
+		readErr bool
+		wantErr error
+	}{
+		{name: "cache still fresh", age: cacheMaxAge - time.Second},
+		{name: "cache too old", age: cacheMaxAge, wantErr: ErrKEKUnavailable},
+		{name: "Secret unreadable keeps the cache", age: cacheMaxAge, readErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cs := fake.NewClientset(kekSecret(settledID, map[string][]byte{"ka": key32(1), settledID: key32(2)}))
+			now := start
+			replica := NewKubernetesKEK(cs, "ns", fakeLister{}, &fakeAudit{})
+			replica.Now = func() time.Time { return now }
+			if err := replica.Bootstrap(ctx); err != nil {
+				t.Fatal(err)
+			}
+			job := NewKubernetesKEK(cs, "ns", fakeLister{}, &fakeAudit{})
+			if err := job.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := job.Retire(ctx, "ka", func(context.Context) (map[string]int, error) { return nil, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if tc.readErr {
+				cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("down")
+				})
+			}
+			ct, err := WrapWithKey(key32(1), key32(9), "victim")
+			if err != nil {
+				t.Fatal(err)
+			}
+			now = start.Add(tc.age)
+			if _, err := replica.Unwrap(ctx, model.WrappedKey{KEKID: "ka", Ciphertext: ct}, "victim"); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 		})
 	}

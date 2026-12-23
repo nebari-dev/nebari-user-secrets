@@ -199,6 +199,48 @@ type putRequest struct {
 	Grants      []model.Grant   `json:"grants"`
 }
 
+// strictObject reports whether raw is one JSON object in which no object has a
+// repeated key or a key that is not lower case. encoding/json matches keys
+// without case and keeps the last of a repeated one, so such a body would answer
+// 200 and could drop the value it was sent to store.
+func strictObject(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var value func(depth int) bool
+	value = func(depth int) bool {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		open, nested := tok.(json.Delim)
+		if depth == 0 && open != '{' {
+			return false
+		}
+		if !nested {
+			return true
+		}
+		if depth == 8 { // the request nests three deep
+			return false
+		}
+		seen := map[string]bool{}
+		for dec.More() {
+			if open == '{' {
+				tok, err := dec.Token()
+				key, ok := tok.(string)
+				if err != nil || !ok || seen[key] || strings.Trim(key, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+					return false
+				}
+				seen[key] = true
+			}
+			if !value(depth + 1) {
+				return false
+			}
+		}
+		_, err = dec.Token() // the closing delimiter
+		return err == nil
+	}
+	return value(0)
+}
+
 func (h *handler) put(w http.ResponseWriter, r *http.Request, p model.Principal) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
@@ -207,6 +249,10 @@ func (h *handler) put(w http.ResponseWriter, r *http.Request, p model.Principal)
 			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large")
 			return
 		}
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if !strictObject(raw) {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
