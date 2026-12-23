@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -115,7 +116,7 @@ var pinKeys = []string{
 	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
-	"PAUSE_IMAGE", "SANDBOX_ACTION_REF",
+	"PAUSE_IMAGE", "SANDBOX_ACTION_REF", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
 }
 
 // copyCheckedKeys are the pins whose values the "no other copy" scan looks
@@ -131,18 +132,19 @@ var copyCheckedKeys = []string{
 	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
-	"PAUSE_IMAGE",
+	"PAUSE_IMAGE", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
 }
 
 // crossChecked are the sources that cannot read ci/pins.env and so hold their
 // own copy, which TestPinsMatchSources compares with the pin.
-var crossChecked = map[string]string{
-	"Dockerfile":              "GO_BUILDER_IMAGE",
-	"internal/guard/probe.go": "PAUSE_IMAGE",
+var crossChecked = map[string][]string{
+	"Dockerfile":              {"GO_BUILDER_IMAGE", "RUNTIME_IMAGE"},
+	"internal/guard/probe.go": {"PAUSE_IMAGE"},
 }
 
 var (
 	dockerfileArg = regexp.MustCompile(`(?m)^ARG GO_BUILDER_IMAGE=(\S*)\s*$`)
+	dockerfileRun = regexp.MustCompile(`(?m)^FROM (gcr\.io/\S*)\s*$`)
 	sandboxRef    = regexp.MustCompile(`nebari-dev/action-nebari-sandbox(?:/[^@\s]*)?@([^\s"'#]+)`)
 )
 
@@ -178,7 +180,13 @@ func TestPinsMatchSources(t *testing.T) {
 		{
 			name:        "Dockerfile ARG GO_BUILDER_IMAGE default",
 			key:         "GO_BUILDER_IMAGE",
-			copies:      dockerfileBuilderArgs,
+			copies:      func(root string) ([]string, error) { return dockerfileMatch(root, dockerfileArg) },
+			wantAtLeast: 1,
+		},
+		{
+			name:        "Dockerfile runtime image",
+			key:         "RUNTIME_IMAGE",
+			copies:      func(root string) ([]string, error) { return dockerfileMatch(root, dockerfileRun) },
 			wantAtLeast: 1,
 		},
 		{
@@ -213,14 +221,16 @@ func TestPinsMatchSources(t *testing.T) {
 	})
 }
 
-func dockerfileBuilderArgs(root string) ([]string, error) {
+// dockerfileMatch returns what re captures in the Dockerfile, which it must match
+// exactly once.
+func dockerfileMatch(root string, re *regexp.Regexp) ([]string, error) {
 	b, err := os.ReadFile(filepath.Join(root, "Dockerfile"))
 	if err != nil {
 		return nil, err
 	}
-	m := dockerfileArg.FindAllSubmatch(b, -1)
+	m := re.FindAllSubmatch(b, -1)
 	if len(m) != 1 {
-		return nil, fmt.Errorf("Dockerfile: want exactly one ARG GO_BUILDER_IMAGE=<default>, found %d", len(m))
+		return nil, fmt.Errorf("Dockerfile: want exactly one match of %s, found %d", re, len(m))
 	}
 	return []string{string(m[0][1])}, nil
 }
@@ -288,7 +298,7 @@ func pinCopies(t *testing.T, fsys fs.FS, pins catalog.Pins) []pinCopy {
 		}
 		for i, line := range strings.Split(string(b), "\n") {
 			for _, key := range copyCheckedKeys {
-				if crossChecked[p] == key {
+				if slices.Contains(crossChecked[p], key) {
 					continue
 				}
 				for _, v := range strings.Fields(pins[key]) {

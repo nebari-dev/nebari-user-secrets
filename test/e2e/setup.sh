@@ -11,20 +11,18 @@ set -euo pipefail
 CLUSTER=us-e2e
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Versions (KIND_NODE_IMAGE, CALICO_VERSION, GATEWAY_API_VERSION,
-# CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE) come
-# from ci/pins.env.
+# CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE) and
+# manifest checksums (CALICO_SHA256, GATEWAY_API_SHA256) come from ci/pins.env.
 source "$ROOT/ci/load-pins.sh"
 NODE_IMAGE=$KIND_NODE_IMAGE
 # Calico manifest from the release tag:
 CALICO_MANIFEST="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
-CALICO_SHA256=3db4c55514b678be853be49b8cb102bed0a00bc0343eec05ac191652dc7211e0
 # NIC's cert-manager values set config.enableGatewayAPI, and cert-manager
 # refuses to start without the Gateway API CRDs. NIC gets them from Envoy
 # Gateway v1.9.1 (pkg/argocd/templates/apps/envoy-gateway.yaml), which builds
 # against sigs.k8s.io/gateway-api GATEWAY_API_VERSION; install that release's
 # standard CRDs.
 GATEWAY_API_MANIFEST="https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
-GATEWAY_API_SHA256=24d931f22abd8e40c973264319ead7cfa09d0fb7716b7ab1ee2ff174cb063a73
 # cert-manager and trust-manager chart versions are the ones NIC pins.
 JETSTACK_REPO=https://charts.jetstack.io
 
@@ -57,7 +55,7 @@ wait_for() {
 }
 
 # apply_verified <url> <sha256>: applies a remote manifest whose checksum
-# matches; update the checksum together with the version.
+# matches.
 apply_verified() {
   local f
   mkdir -p "$TMP"
