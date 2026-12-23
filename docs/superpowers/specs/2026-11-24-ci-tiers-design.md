@@ -155,7 +155,8 @@ One file, `ci/pins.env`, `KEY=value` lines with a comment per pin giving its sou
 | `NIC_FIXTURES_REF` | de81b1131fbe26fca289f841347d84af727f692f |
 | `NIC_REQUIRED_COMMIT` | de81b1131fbe26fca289f841347d84af727f692f (#787) |
 | `KEYCLOAK_IMAGE` | quay.io/keycloak/keycloak:<tag>@sha256:<digest>, matching the Keycloak NIC deploys |
-| `GO_BUILDER_IMAGE` | golang:1.26@sha256:<digest> (Task 28's carry-forward lands here) |
+| `GO_VERSION` | 1.26.12, the release in `GO_BUILDER_IMAGE` |
+| `GO_BUILDER_IMAGE` | golang:1.26.12@sha256:<digest> (Task 28's carry-forward lands here) |
 | `PAUSE_IMAGE` | registry.k8s.io/pause:3.10@sha256:ee6521f2... |
 | `CURL_IMAGE` | curl image by digest, for in-cluster HTTP from `setup.sh` and the e2e helpers (added in Task 24) |
 | `SANDBOX_ACTION_REF` | v3.0.0 (documentation only, see below) |

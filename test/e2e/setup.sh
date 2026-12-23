@@ -80,11 +80,16 @@ chart_verified() {
 }
 
 # check_images_pinned fails if a pod runs an image without a digest, other than
-# the service under test and the node image's own.
+# the service under test and those the kind node image brings.
 check_images_pinned() {
   local images
   images=$(kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')
-  images=$(sort -u <<<"$images" | grep -vE '@sha256:|^registry\.k8s\.io/|^docker\.io/kindest/' | grep -vxF "$IMG" || true)
+  if [[ -z "$images" ]]; then
+    echo "no pods to check for pinned images" >&2
+    return 1
+  fi
+  local node='registry\.k8s\.io/(coredns/coredns|etcd|kube-(apiserver|controller-manager|proxy|scheduler))|docker\.io/kindest/local-path-(provisioner|helper)'
+  images=$(sort -u <<<"$images" | grep -vE "@sha256:|^($node):[^/]*\$" | grep -vxF "$IMG" || true)
   if [[ -n "$images" ]]; then
     echo "images without a digest in ci/pins.env: $images" >&2
     return 1

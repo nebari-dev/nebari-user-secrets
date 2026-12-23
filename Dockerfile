@@ -3,7 +3,7 @@
 # platform, so multi-arch builds need no QEMU emulation.
 # GO_BUILDER_IMAGE comes from ci/pins.env (the Makefile passes it); this default
 # is checked against the pin by test/journeys/catalog.
-ARG GO_BUILDER_IMAGE=golang:1.26@sha256:6e59e17a20f13c102e49d82dffab66d41cffe6c266b225d82794328aea859ab5
+ARG GO_BUILDER_IMAGE=golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3
 FROM --platform=$BUILDPLATFORM ${GO_BUILDER_IMAGE} AS builder
 ARG TARGETOS
 ARG TARGETARCH
