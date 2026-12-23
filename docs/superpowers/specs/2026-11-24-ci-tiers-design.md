@@ -160,6 +160,8 @@ One file, `ci/pins.env`, `KEY=value` lines with a comment per pin giving its sou
 | `CURL_IMAGE` | curl image by digest, for in-cluster HTTP from `setup.sh` and the e2e helpers (added in Task 24) |
 | `SANDBOX_ACTION_REF` | v3.0.0 (documentation only, see below) |
 
+Every image, archive and manifest above also has its digest or checksum in the file, so an upstream that moves a tag cannot change what CI runs. The policy matrix takes its node images from `POLICY_NODE_IMAGES`.
+
 Readers: `test/e2e/setup.sh`, `test/policy/run-all.sh`, `test/policy/run.sh` and `hack/kind.sh` load it through `ci/load-pins.sh`, which exports each line as literal text (bash cannot `source` an unquoted value with spaces, such as `POLICY_K8S_VERSIONS`, and quoting would leak quotes into Make and `$GITHUB_ENV`); the Makefile `include`s it; workflows load it into `$GITHUB_ENV` in their first step; the Dockerfile takes `GO_BUILDER_IMAGE` as a build arg from the Makefile. Two pins cannot be read from a file: the Go constant `guard.PauseImage` and the `uses:` refs in workflows (GitHub does not template `uses:`). For these, Tier 1's catalog test asserts that the constant equals `PAUSE_IMAGE`, that the Dockerfile's `ARG GO_BUILDER_IMAGE` default equals the pin, and that every `nebari-dev/action-nebari-sandbox` ref in the workflows equals `SANDBOX_ACTION_REF`.
 
 ## Job summaries

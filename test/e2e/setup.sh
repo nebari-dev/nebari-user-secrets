@@ -12,8 +12,8 @@ CLUSTER=us-e2e
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Versions (KIND_NODE_IMAGE, CALICO_VERSION, GATEWAY_API_VERSION,
 # CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE,
-# SOCAT_IMAGE) and manifest checksums (CALICO_SHA256, GATEWAY_API_SHA256) come
-# from ci/pins.env.
+# SOCAT_IMAGE) and the checksums and image digests that go with them come from
+# ci/pins.env.
 source "$ROOT/ci/load-pins.sh"
 NODE_IMAGE=$KIND_NODE_IMAGE
 # Calico manifest from the release tag:
@@ -55,8 +55,8 @@ wait_for() {
   done
 }
 
-# apply_verified <url> <sha256>: applies a remote manifest whose checksum
-# matches.
+# apply_verified <url> <sha256> [sed script]: applies a remote manifest whose
+# checksum matches, edited by the script.
 apply_verified() {
   local f
   mkdir -p "$TMP"
@@ -64,8 +64,31 @@ apply_verified() {
   # Chained, so a mismatch stops the apply even where set -e is off.
   curl -fsSL --retry 3 --max-time 120 -o "$f" "$1" &&
     echo "$2  $f" | sha256sum --check --quiet &&
+    sed -i -e "${3:-}" "$f" &&
     kubectl apply --server-side -f "$f" >/dev/null &&
     rm -f "$f"
+}
+
+# chart_verified <chart> <version> <sha256>: downloads a Jetstack chart, checks
+# it and prints its path.
+chart_verified() {
+  local f="$TMP/$1-$2.tgz"
+  mkdir -p "$TMP"
+  curl -fsSL --retry 3 --max-time 120 -o "$f" "$JETSTACK_REPO/charts/$1-$2.tgz" &&
+    echo "$3  $f" | sha256sum --check --quiet &&
+    echo "$f"
+}
+
+# check_images_pinned fails if a pod runs an image without a digest, other than
+# the service under test and the node image's own.
+check_images_pinned() {
+  local images
+  images=$(kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.initContainers[*]}{.image}{"\n"}{end}{range .spec.containers[*]}{.image}{"\n"}{end}{end}')
+  images=$(sort -u <<<"$images" | grep -vE '@sha256:|^registry\.k8s\.io/|^docker\.io/kindest/' | grep -vxF "$IMG" || true)
+  if [[ -n "$images" ]]; then
+    echo "images without a digest in ci/pins.env: $images" >&2
+    return 1
+  fi
 }
 
 create_cluster() {
@@ -87,7 +110,10 @@ EOF
 
 install_calico() {
   log "installing Calico $CALICO_VERSION"
-  apply_verified "$CALICO_MANIFEST" "$CALICO_SHA256"
+  apply_verified "$CALICO_MANIFEST" "$CALICO_SHA256" "
+    s|\(/calico/cni:$CALICO_VERSION\)\$|\1@$CALICO_CNI_DIGEST|
+    s|\(/calico/kube-controllers:$CALICO_VERSION\)\$|\1@$CALICO_KUBE_CONTROLLERS_DIGEST|
+    s|\(/calico/node:$CALICO_VERSION\)\$|\1@$CALICO_NODE_DIGEST|"
   kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
   kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
   kubectl wait --for=condition=Ready nodes --all --timeout=300s
@@ -98,11 +124,19 @@ install_cert_manager() {
   log "installing Gateway API $GATEWAY_API_VERSION CRDs"
   apply_verified "$GATEWAY_API_MANIFEST" "$GATEWAY_API_SHA256"
   log "installing cert-manager $CERT_MANAGER_VERSION and trust-manager $TRUST_MANAGER_VERSION with NIC's values"
-  helm upgrade --install cert-manager cert-manager --repo "$JETSTACK_REPO" --version "$CERT_MANAGER_VERSION" \
-    --namespace cert-manager --create-namespace \
+  local chart
+  chart=$(chart_verified cert-manager "$CERT_MANAGER_VERSION" "$CERT_MANAGER_CHART_SHA256")
+  helm upgrade --install cert-manager "$chart" --namespace cert-manager --create-namespace \
+    --set "image.digest=$CERT_MANAGER_CONTROLLER_DIGEST" \
+    --set "webhook.image.digest=$CERT_MANAGER_WEBHOOK_DIGEST" \
+    --set "cainjector.image.digest=$CERT_MANAGER_CAINJECTOR_DIGEST" \
+    --set "acmesolver.image.digest=$CERT_MANAGER_ACMESOLVER_DIGEST" \
+    --set "startupapicheck.image.digest=$CERT_MANAGER_STARTUPAPICHECK_DIGEST" \
     -f "$FIXTURES/nic/values/cert-manager/base.yaml" --wait --timeout 5m
-  helm upgrade --install trust-manager trust-manager --repo "$JETSTACK_REPO" --version "$TRUST_MANAGER_VERSION" \
-    --namespace cert-manager \
+  chart=$(chart_verified trust-manager "$TRUST_MANAGER_VERSION" "$TRUST_MANAGER_CHART_SHA256")
+  helm upgrade --install trust-manager "$chart" --namespace cert-manager \
+    --set "image.digest=$TRUST_MANAGER_DIGEST" \
+    --set "defaultPackageImage.digest=$TRUST_MANAGER_PACKAGE_DIGEST" \
     -f "$FIXTURES/nic/values/trust-manager/base.yaml" --wait --timeout 5m
 }
 
@@ -214,6 +248,7 @@ case "${1:-}" in
     apply_bundle
     restart_service
     install_clients
+    check_images_pinned
     log "ready: KUBECONFIG=$KUBECONFIG"
     ;;
   down)

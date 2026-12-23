@@ -116,13 +116,18 @@ func TestPinsRequire(t *testing.T) {
 	}
 }
 
-// pinKeys are the keys ci/pins.env must hold.
+// pinKeys are the keys ci/pins.env holds. Any other is refused: CI exports every
+// line, so a GOFLAGS or KUBECONFIG there would change what the tests do.
 var pinKeys = []string{
 	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
 	"PAUSE_IMAGE", "SANDBOX_ACTION_REF", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE",
 	"SOCAT_IMAGE",
+	"HELM_SHA256", "POLICY_NODE_IMAGES", "CALICO_CNI_DIGEST", "CALICO_KUBE_CONTROLLERS_DIGEST", "CALICO_NODE_DIGEST",
+	"CERT_MANAGER_CHART_SHA256", "CERT_MANAGER_ACMESOLVER_DIGEST", "CERT_MANAGER_CAINJECTOR_DIGEST",
+	"CERT_MANAGER_CONTROLLER_DIGEST", "CERT_MANAGER_STARTUPAPICHECK_DIGEST", "CERT_MANAGER_WEBHOOK_DIGEST",
+	"TRUST_MANAGER_CHART_SHA256", "TRUST_MANAGER_DIGEST", "TRUST_MANAGER_PACKAGE_DIGEST",
 }
 
 // copyCheckedKeys are the pins whose values the "no other copy" scan looks
@@ -139,6 +144,10 @@ var copyCheckedKeys = []string{
 	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
 	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
 	"PAUSE_IMAGE", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE", "SOCAT_IMAGE",
+	"HELM_SHA256", "POLICY_NODE_IMAGES", "CALICO_CNI_DIGEST", "CALICO_KUBE_CONTROLLERS_DIGEST", "CALICO_NODE_DIGEST",
+	"CERT_MANAGER_CHART_SHA256", "CERT_MANAGER_ACMESOLVER_DIGEST", "CERT_MANAGER_CAINJECTOR_DIGEST",
+	"CERT_MANAGER_CONTROLLER_DIGEST", "CERT_MANAGER_STARTUPAPICHECK_DIGEST", "CERT_MANAGER_WEBHOOK_DIGEST",
+	"TRUST_MANAGER_CHART_SHA256", "TRUST_MANAGER_DIGEST", "TRUST_MANAGER_PACKAGE_DIGEST",
 }
 
 // crossChecked are the sources that cannot read ci/pins.env and so hold their
@@ -151,6 +160,8 @@ var crossChecked = map[string][]string{
 var (
 	dockerfileArg = regexp.MustCompile(`(?m)^ARG GO_BUILDER_IMAGE=(\S*)\s*$`)
 	dockerfileRun = regexp.MustCompile(`(?m)^FROM (gcr\.io/\S*)\s*$`)
+	usesLine      = regexp.MustCompile(`(?m)^[\s-]*uses:\s*(.*?)\s*$`)
+	usesCommit    = regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40} # v\S+$`)
 	summaryCall   = regexp.MustCompile(`(?m)/cmd/summary .*$`)
 	toolVersion   = regexp.MustCompile(`(?m)^\s+version:\s*(.*?)\s*$`)
 	pinnedVersion = regexp.MustCompile(`^\$\{\{ env\.([A-Z0-9_]+) \}\}$`)
@@ -159,17 +170,14 @@ var (
 
 func TestPinsMatchSources(t *testing.T) {
 	root := repoRoot(t)
-	f, err := os.Open(filepath.Join(root, "ci", "pins.env"))
-	if err != nil {
-		t.Fatalf("open pins: %v", err)
-	}
-	defer func() { _ = f.Close() }()
-	pins, err := catalog.LoadPins(f)
-	if err != nil {
-		t.Fatalf("LoadPins(ci/pins.env): %v", err)
-	}
+	pins := repoPins(t, root)
 	if err := pins.Require(pinKeys...); err != nil {
 		t.Fatal(err)
+	}
+	for k := range pins {
+		if !slices.Contains(pinKeys, k) {
+			t.Errorf("ci/pins.env holds %s, which is not a known pin", k)
+		}
 	}
 
 	tests := []struct {
@@ -223,31 +231,6 @@ func TestPinsMatchSources(t *testing.T) {
 		})
 	}
 
-	t.Run("workflow tool versions come from the pins", func(t *testing.T) {
-		n := 0
-		for p, b := range workflowFiles(t, root) {
-			for _, m := range toolVersion.FindAllSubmatch(b, -1) {
-				n++
-				if pin := pinnedVersion.FindSubmatch(m[1]); pin == nil || pins[string(pin[1])] == "" {
-					t.Errorf("%s: version: %s, want ${{ env.<key of ci/pins.env> }}", p, m[1])
-				}
-			}
-		}
-		if n == 0 {
-			t.Error("no version: input found in any workflow")
-		}
-	})
-	t.Run("every tier 1 and 2 summary requires its checks to pass", func(t *testing.T) {
-		calls := summaryCall.FindAll(workflowFiles(t, root)[".github/workflows/ci.yml"], -1)
-		if len(calls) != 3 { // tier1, tier2-e2e, tier2-policy
-			t.Errorf("ci.yml runs cmd/summary %d times, want 3", len(calls))
-		}
-		for _, c := range calls {
-			if !bytes.Contains(c, []byte(" --require-pass")) {
-				t.Errorf("ci.yml: %s lacks --require-pass", c)
-			}
-		}
-	})
 	t.Run("no other copy of a pin value", func(t *testing.T) {
 		for _, c := range pinCopies(t, os.DirFS(root), pins) {
 			t.Errorf("%s holds %s's value %q: read it from ci/pins.env instead", c.where, c.key, c.value)
@@ -430,4 +413,85 @@ func repoRoot(t *testing.T) string {
 		t.Fatal("runtime.Caller failed")
 	}
 	return filepath.Join(filepath.Dir(file), "..", "..", "..")
+}
+
+// repoPins reads ci/pins.env.
+func repoPins(t *testing.T, root string) catalog.Pins {
+	t.Helper()
+	f, err := os.Open(filepath.Join(root, "ci", "pins.env"))
+	if err != nil {
+		t.Fatalf("open pins: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	pins, err := catalog.LoadPins(f)
+	if err != nil {
+		t.Fatalf("LoadPins(ci/pins.env): %v", err)
+	}
+	return pins
+}
+
+// TestWorkflowsArePinned checks that nothing a workflow runs can change
+// without a change in this repo, and that no job can pass without its tests.
+func TestWorkflowsArePinned(t *testing.T) {
+	root := repoRoot(t)
+	pins := repoPins(t, root)
+	t.Run("workflow tool versions come from the pins", func(t *testing.T) {
+		n := 0
+		for p, b := range workflowFiles(t, root) {
+			for _, m := range toolVersion.FindAllSubmatch(b, -1) {
+				n++
+				if pin := pinnedVersion.FindSubmatch(m[1]); pin == nil || pins[string(pin[1])] == "" {
+					t.Errorf("%s: version: %s, want ${{ env.<key of ci/pins.env> }}", p, m[1])
+				}
+			}
+		}
+		if n == 0 {
+			t.Error("no version: input found in any workflow")
+		}
+	})
+	t.Run("a node image for every policy version", func(t *testing.T) {
+		images := strings.Fields(pins["POLICY_NODE_IMAGES"])
+		versions := strings.Fields(pins["POLICY_K8S_VERSIONS"])
+		if len(images) != len(versions) {
+			t.Fatalf("%d images for %d versions", len(images), len(versions))
+		}
+		for i, v := range versions {
+			if !strings.HasPrefix(images[i], "kindest/node:"+v+"@sha256:") {
+				t.Errorf("image %d is %s, want kindest/node:%s by digest", i, images[i], v)
+			}
+		}
+	})
+	t.Run("actions are pinned by commit and restore no cache", func(t *testing.T) {
+		for p, b := range workflowFiles(t, root) {
+			for _, m := range usesLine.FindAllSubmatch(b, -1) {
+				if !usesCommit.Match(m[1]) {
+					t.Errorf("%s: uses: %s, want <action>@<40-hex commit> # <release tag>", p, m[1])
+				}
+			}
+			for action, off := range map[string]string{
+				"actions/setup-go@": "cache: false", "golangci/golangci-lint-action@": "skip-cache: true",
+			} {
+				// The step's own lines: up to the next step.
+				for _, step := range strings.Split(string(b), "\n      - ") {
+					if strings.Contains(step, "uses: "+action) && !strings.Contains(step+"\n", "\n          "+off+"\n") {
+						t.Errorf("%s: a step uses %s without %s", p, action, off)
+					}
+				}
+			}
+			if strings.Contains(string(b), "actions/cache") {
+				t.Errorf("%s: uses actions/cache", p)
+			}
+		}
+	})
+	t.Run("every tier 1 and 2 summary requires its checks to pass", func(t *testing.T) {
+		calls := summaryCall.FindAll(workflowFiles(t, root)[".github/workflows/ci.yml"], -1)
+		if len(calls) != 3 { // tier1, tier2-e2e, tier2-policy
+			t.Errorf("ci.yml runs cmd/summary %d times, want 3", len(calls))
+		}
+		for _, c := range calls {
+			if !bytes.Contains(c, []byte(" --require-pass")) {
+				t.Errorf("ci.yml: %s lacks --require-pass", c)
+			}
+		}
+	})
 }

@@ -20,9 +20,10 @@ coverage-doc:
 build:
 	CGO_ENABLED=0 go build ./...
 
-# K8S_VERSION=<kindest/node tag> runs one version; default: POLICY_K8S_VERSIONS.
+# K8S_VERSION=<version in POLICY_K8S_VERSIONS> runs one; default: all of them.
+# make exports it to the script, from the command line or the environment.
 policy-test:
-	K8S_VERSION=$(K8S_VERSION) bash test/policy/run-all.sh
+	bash test/policy/run-all.sh
 
 kind-up:
 	bash hack/kind.sh up
