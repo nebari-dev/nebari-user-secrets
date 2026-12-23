@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -355,9 +356,12 @@ func TestDurabilityAcrossRestart(t *testing.T) {
 	mustRun(t, time.Minute, "kubectl", "-n", serviceNS, "rollout", "restart", "deployment/user-secrets")
 	mustRun(t, 5*time.Minute, "kubectl", "-n", serviceNS, "rollout", "status", "deployment/user-secrets", "--timeout=280s")
 	restarted := servicePods(t)
-	// A changed pod template, so that the upgrade really replaces the pods.
+	// A changed pod template, so that the upgrade really replaces the pods; a new
+	// value on every run, so that it also does on a cluster used before.
+	memory := fmt.Sprintf("resources.requests.memory=%d", 64<<20+time.Now().Unix()%1_000_000)
 	mustRun(t, 6*time.Minute, "helm", "upgrade", releaseName, chartDir, "--namespace", serviceNS,
-		"--reuse-values", "--set", "resources.requests.cpu=60m", "--wait", "--timeout", "5m")
+		"--reuse-values", "--set-string", memory, "--wait", "--timeout", "5m")
+	mustRun(t, 5*time.Minute, "kubectl", "-n", serviceNS, "rollout", "status", "deployment/user-secrets", "--timeout=280s")
 	for name := range servicePods(t) {
 		if restarted[name] {
 			t.Errorf("pod %s is still running after the upgrade: it upgraded nothing", name)

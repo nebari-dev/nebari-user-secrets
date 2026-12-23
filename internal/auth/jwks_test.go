@@ -266,6 +266,66 @@ func TestJWKSKeySetConcurrentMissesCoalesce(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// While Keycloak hangs, only the first request waits for it. Once it answers
+// again, a key it removed meanwhile stops working.
+func TestJWKSKeySetServesCachedKeyWhileKeycloakHangs(t *testing.T) {
+	a, b := newSigner(t, "a"), newSigner(t, "b")
+	srv := newJWKSServer(t, a)
+	c := &clock{t: time.Unix(1_000_000, 0)}
+	var down atomic.Bool
+	started, release := make(chan struct{}, 10), make(chan struct{})
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if down.Load() {
+			return nil, context.DeadlineExceeded
+		}
+		if srv.hits.Load() > 0 {
+			started <- struct{}{}
+			<-release
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	ks := NewJWKSKeySet(srv.srv.URL, client, c.now)
+	tok := a.sign(t, "a")
+	verify := func() error { _, err := ks.VerifySignature(context.Background(), tok); return err }
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+	down.Store(true)
+	c.add(keyMaxAge)
+	if err := verify(); err != nil {
+		t.Fatalf("first failure: %v", err)
+	}
+	down.Store(false) // from here on requests hang until release
+	c.add(refetchWindow)
+	for i := range 3 { // the first starts the refresh, the others find it running
+		done := make(chan error, 1)
+		go func() { done <- verify() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("request %d: %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d waited for the hanging fetch", i)
+		}
+	}
+	<-started
+	srv.setKeys(b)
+	close(release)
+	for deadline := time.Now().Add(5 * time.Second); verify() == nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("removed key still accepted after the background refresh")
+		}
+	}
+	if got := srv.hits.Load(); got != 2 {
+		t.Fatalf("hits = %d, want 2", got)
+	}
+}
+
 func TestJWKSKeySetFetchSurvivesLeaderCancel(t *testing.T) {
 	a := newSigner(t, "a")
 	url, client, hits, started, release := blockingServer(t, a)

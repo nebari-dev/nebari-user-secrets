@@ -38,7 +38,8 @@ type fetchCall struct{ done chan struct{} }
 // kid was cached less than keyMaxAge ago never causes a fetch, whether or not its
 // signature is good. An absent kid or an older cache may trigger one, at most
 // once per refetchWindow process-wide; concurrent callers share it. While
-// fetches fail, cached keys serve until keyStaleLimit. Safe for concurrent use.
+// fetches fail, cached keys serve until keyStaleLimit, and after a failure they
+// do so without waiting for the next attempt. Safe for concurrent use.
 type JWKSKeySet struct {
 	url    string
 	client *http.Client
@@ -47,6 +48,7 @@ type JWKSKeySet struct {
 	mu        sync.Mutex
 	keys      map[string]jose.JSONWebKey
 	readAt    time.Time // when keys was last read successfully
+	failedAt  time.Time // start of the last fetch if it failed, else zero
 	lastFetch time.Time
 	fetched   bool
 	inflight  *fetchCall
@@ -109,6 +111,18 @@ func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, b
 		k.mu.Unlock()
 		return key, true, nil
 	}
+	now := k.now()
+	mayFetch := !k.fetched || now.Sub(k.lastFetch) >= refetchWindow
+	// The JWKS was unreadable moments ago: a request that has a usable key does
+	// not wait for the next attempt, which may hang until its timeout.
+	if key, ok := k.cached(kid, keyStaleLimit); ok && now.Sub(k.failedAt) < keyMaxAge {
+		if k.inflight == nil && mayFetch {
+			call := k.startFetch(now)
+			go func() { _ = k.refresh(ctx, call, now) }() // failedAt keeps the outcome
+		}
+		k.mu.Unlock()
+		return key, true, nil
+	}
 	if call := k.inflight; call != nil {
 		k.mu.Unlock()
 		select {
@@ -121,8 +135,7 @@ func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, b
 		k.mu.Unlock()
 		return key, ok, nil
 	}
-	now := k.now()
-	if k.fetched && now.Sub(k.lastFetch) < refetchWindow {
+	if !mayFetch {
 		key, ok := k.cached(kid, keyStaleLimit)
 		k.mu.Unlock()
 		if ok {
@@ -130,10 +143,27 @@ func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, b
 		}
 		return jose.JSONWebKey{}, false, errKeyLookupLimited
 	}
+	call := k.startFetch(now)
+	k.mu.Unlock()
+	err := k.refresh(ctx, call, now)
+	k.mu.Lock()
+	key, ok := k.cached(kid, keyStaleLimit)
+	k.mu.Unlock()
+	if err != nil && !ok {
+		return jose.JSONWebKey{}, false, err
+	}
+	return key, ok, nil
+}
+
+// startFetch claims the fetch that refresh then runs. The caller holds mu.
+func (k *JWKSKeySet) startFetch(now time.Time) *fetchCall {
 	call := &fetchCall{done: make(chan struct{})}
 	k.inflight, k.lastFetch, k.fetched = call, now, true
-	k.mu.Unlock()
+	return call
+}
 
+// refresh runs the fetch claimed at now, stores its result and wakes the waiters.
+func (k *JWKSKeySet) refresh(ctx context.Context, call *fetchCall, now time.Time) error {
 	// The fetch is detached from the caller's cancellation: a client that
 	// drops its connection must not abort a refresh that waiters share and
 	// that has already spent the window. It keeps the span, and is bounded.
@@ -143,16 +173,14 @@ func (k *JWKSKeySet) lookup(ctx context.Context, kid string) (jose.JSONWebKey, b
 
 	k.mu.Lock()
 	if err == nil {
-		k.keys, k.readAt = keys, now
+		k.keys, k.readAt, k.failedAt = keys, now, time.Time{}
+	} else {
+		k.failedAt = now
 	}
 	k.inflight = nil
-	key, ok := k.cached(kid, keyStaleLimit)
 	k.mu.Unlock()
 	close(call.done)
-	if err != nil && !ok {
-		return jose.JSONWebKey{}, false, err
-	}
-	return key, ok, nil
+	return err
 }
 
 func (k *JWKSKeySet) fetch(ctx context.Context) (map[string]jose.JSONWebKey, error) {
