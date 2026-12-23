@@ -18,7 +18,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
     go build -trimpath -o /out/user-secrets-init ./cmd/user-secrets-init
 
-FROM gcr.io/distroless/static:nonroot
+# Digest from: docker buildx imagetools inspect gcr.io/distroless/static:nonroot
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 WORKDIR /
 COPY --from=builder /out/user-secrets /user-secrets
 COPY --from=builder /out/user-secrets-init /user-secrets-init

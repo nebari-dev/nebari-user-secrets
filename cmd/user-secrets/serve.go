@@ -71,7 +71,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 }
 
 // newHTTPServer returns a server with bounded headers and timeouts. The header
-// cap (16 KiB) bounds a bearer token before anything parses it.
+// cap (16 KiB) bounds a bearer token before anything parses it. HTTP/2 is off:
+// one connection could hold 250 request bodies in memory at once.
 func newHTTPServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
@@ -81,6 +82,7 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    16 << 10,
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 	}
 }
 

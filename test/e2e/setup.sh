@@ -13,12 +13,14 @@ NODE_IMAGE=kindest/node:v1.34.3
 # Calico v3.32.3, manifest from the release tag:
 CALICO_VERSION=v3.32.3
 CALICO_MANIFEST="https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/calico.yaml"
+CALICO_SHA256=3db4c55514b678be853be49b8cb102bed0a00bc0343eec05ac191652dc7211e0
 # NIC's cert-manager values set config.enableGatewayAPI, and cert-manager
 # refuses to start without the Gateway API CRDs. NIC gets them from Envoy
 # Gateway v1.9.1 (pkg/argocd/templates/apps/envoy-gateway.yaml), which builds
 # against sigs.k8s.io/gateway-api v1.6.1; install that release's standard CRDs.
 GATEWAY_API_VERSION=v1.6.1
 GATEWAY_API_MANIFEST="https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
+GATEWAY_API_SHA256=24d931f22abd8e40c973264319ead7cfa09d0fb7716b7ab1ee2ff174cb063a73
 # Chart versions pinned by NIC at de81b11 (pkg/argocd/templates/apps/*.yaml).
 JETSTACK_REPO=https://charts.jetstack.io
 CERT_MANAGER_VERSION=v1.17.2
@@ -51,6 +53,19 @@ wait_for() {
   done
 }
 
+# apply_verified <url> <sha256>: applies a remote manifest whose checksum
+# matches; update the checksum together with the version.
+apply_verified() {
+  local f
+  mkdir -p "$TMP"
+  f=$(mktemp "$TMP/manifest.XXXXXX")
+  # Chained, so a mismatch stops the apply even where set -e is off.
+  curl -fsSL --retry 3 --max-time 120 -o "$f" "$1" &&
+    echo "$2  $f" | sha256sum --check --quiet &&
+    kubectl apply --server-side -f "$f" >/dev/null &&
+    rm -f "$f"
+}
+
 create_cluster() {
   mkdir -p "$ROOT/.kube"
   if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
@@ -70,7 +85,7 @@ EOF
 
 install_calico() {
   log "installing Calico $CALICO_VERSION"
-  kubectl apply --server-side -f "$CALICO_MANIFEST" >/dev/null
+  apply_verified "$CALICO_MANIFEST" "$CALICO_SHA256"
   kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
   kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
   kubectl wait --for=condition=Ready nodes --all --timeout=300s
@@ -79,7 +94,7 @@ install_calico() {
 
 install_cert_manager() {
   log "installing Gateway API $GATEWAY_API_VERSION CRDs"
-  kubectl apply --server-side -f "$GATEWAY_API_MANIFEST" >/dev/null
+  apply_verified "$GATEWAY_API_MANIFEST" "$GATEWAY_API_SHA256"
   log "installing cert-manager $CERT_MANAGER_VERSION and trust-manager $TRUST_MANAGER_VERSION with NIC's values"
   helm upgrade --install cert-manager cert-manager --repo "$JETSTACK_REPO" --version "$CERT_MANAGER_VERSION" \
     --namespace cert-manager --create-namespace \

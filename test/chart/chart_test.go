@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -293,6 +294,16 @@ func TestValidateFails(t *testing.T) {
 				t.Fatalf("error %q does not mention %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// The policy's name is fixed, so a selector that names the release would drop
+// the running pods from it when the release is renamed.
+func TestNetworkPolicySelectsPodsOfAnyRelease(t *testing.T) {
+	spec := find(t, render(t), "NetworkPolicy").Spec
+	want := map[string]any{"matchLabels": map[string]any{"app.kubernetes.io/name": "user-secrets"}}
+	if got := spec["podSelector"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("podSelector = %v, want %v", got, want)
 	}
 }
 

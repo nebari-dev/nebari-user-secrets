@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -276,6 +278,28 @@ func TestHealthHandler(t *testing.T) {
 				t.Fatalf("code = %d, want %d", rec.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestHTTPServerSpeaksOnlyHTTP1(t *testing.T) {
+	cert, key := writePair(t, t.TempDir(), "h1", time.Now())
+	s := newHTTPServer("", http.NotFoundHandler())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = s.ServeTLS(ln, cert, key) }()
+	defer func() { _ = s.Close() }()
+	c, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // only the negotiated protocol matters
+		NextProtos:         []string{"h2", "http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	if got := c.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
+		t.Fatalf("negotiated %q, want http/1.1", got)
 	}
 }
 

@@ -8,9 +8,11 @@ metadata:
   labels:
     {{- include "user-secrets.labels" . | nindent 4 }}
 spec:
+  # Not by release: this object's name is fixed, so rendering a renamed release
+  # over it would otherwise leave the pods that still run without any policy.
   podSelector:
     matchLabels:
-      {{- include "user-secrets.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/name: user-secrets
   policyTypes: [Ingress]
   ingress:
     - from:
