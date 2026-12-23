@@ -26,6 +26,7 @@ const (
 	issPublic   = "https://nebari.example.com/auth/realms/nebari"
 	issInternal = "http://keycloak.keycloak.svc/auth/realms/nebari"
 	spaClient   = "nebari-landing-spa"
+	victim      = "sub-victim"
 )
 
 var fixedNow = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
@@ -126,6 +127,17 @@ func TestVerify(t *testing.T) {
 		{"alg none", noneTok, model.Principal{}, true, nil},
 		{"missing sub", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { delete(m, "sub") })), model.Principal{}, true, nil},
 		{"empty sub", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["sub"] = "" })), model.Principal{}, true, nil},
+		{"second sub in capitals", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["SUB"] = victim })), model.Principal{}, true, nil},
+		{"second sub before the real one", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["Sub"] = victim })), model.Principal{}, true, nil},
+		{"sub with a letter that folds to s", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["\u017fub"] = victim })), model.Principal{}, true, nil},
+		{"azp only in capitals", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) {
+			delete(m, "azp")
+			m["AZP"] = spaClient
+		})), model.Principal{}, true, nil},
+		{"expired, with a later Exp", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) {
+			m["exp"] = fixedNow.Add(-time.Minute).Unix()
+			m["exP"] = fixedNow.Add(time.Hour).Unix()
+		})), model.Principal{}, true, nil},
 		{"signed by unknown key", sign(t, jose.RS256, other, "k1", baseClaims()), model.Principal{}, true, nil},
 		{"no exp", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { delete(m, "exp") })), model.Principal{}, true, nil},
 		{"nbf in future", sign(t, jose.RS256, key, "k1", mutate(func(m map[string]any) { m["nbf"] = fixedNow.Add(10 * time.Minute).Unix() })), model.Principal{}, true, nil},

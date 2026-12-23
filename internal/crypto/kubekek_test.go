@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -423,6 +424,60 @@ func TestRetiredKeyStopsOpening(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// A read that began before a key was retired and ends after a later read must
+// not bring the key back.
+func TestSlowReadDoesNotRestoreRetiredKey(t *testing.T) {
+	old := kekSecret("k2", map[string][]byte{"k1": key32(1), "k2": key32(2)})
+	cs := fake.NewClientset(old.DeepCopy())
+	k := NewKubernetesKEK(cs, "ns", fakeLister{}, &fakeAudit{})
+	ctx := context.Background()
+	if err := k.Bootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ct, err := WrapWithKey(key32(1), key32(9), "sub-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := model.WrappedKey{KEKID: "k1", Ciphertext: ct}
+	if _, err := k.Unwrap(ctx, w, "sub-1"); err != nil {
+		t.Fatalf("before the retirement: %v", err)
+	}
+
+	var slow atomic.Bool
+	slow.Store(true)
+	started, release := make(chan struct{}), make(chan struct{})
+	cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !slow.CompareAndSwap(true, false) {
+			return false, nil, nil
+		}
+		close(started)
+		<-release
+		return true, old.DeepCopy(), nil
+	})
+	done := make(chan error, 1)
+	go func() { done <- k.Load(ctx) }()
+	<-started
+	// The fake client runs one call at a time: change its store directly.
+	if err := cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"),
+		kekSecret("k2", map[string][]byte{"k2": key32(2)}), "ns"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := cs.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), "ns", kekSecretName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := k.install(s.(*corev1.Secret), k.startRead()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Unwrap(ctx, w, "sub-1"); !errors.Is(err, ErrKEKUnavailable) {
+		t.Fatalf("Unwrap with the retired key: err = %v, want ErrKEKUnavailable", err)
 	}
 }
 

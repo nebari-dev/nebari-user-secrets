@@ -3,8 +3,10 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -45,6 +47,8 @@ func NewSessionVerifier(keys oidc.KeySet, issuers []string, clientID string, now
 	return v
 }
 
+// sessionClaims is decoded only after ambiguousClaims: encoding/json also fills
+// a field from a claim whose name differs in case.
 type sessionClaims struct {
 	Iss               string   `json:"iss"`
 	Typ               string   `json:"typ"`
@@ -52,6 +56,19 @@ type sessionClaims struct {
 	Sub               string   `json:"sub"`
 	PreferredUsername string   `json:"preferred_username"`
 	Groups            []string `json:"groups"`
+}
+
+// ambiguousClaims reports whether a claim this service or go-oidc reads is also,
+// or only, present under a name that differs in case, such as "SUB".
+func ambiguousClaims(all map[string]json.RawMessage) bool {
+	for name := range all {
+		for _, want := range []string{"iss", "typ", "azp", "sub", "exp", "nbf", "preferred_username", "groups"} {
+			if name != want && strings.EqualFold(name, want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Verify checks bearer, the raw token without the "Bearer " prefix. Every
@@ -73,6 +90,10 @@ func (v *SessionVerifier) Verify(ctx context.Context, bearer string) (model.Prin
 	tok, err := v.verifier.Verify(ctx, bearer)
 	if err != nil {
 		return model.Principal{}, reject("signature")
+	}
+	var all map[string]json.RawMessage
+	if err := tok.Claims(&all); err != nil || ambiguousClaims(all) {
+		return model.Principal{}, reject("claims")
 	}
 	var c sessionClaims
 	if err := tok.Claims(&c); err != nil {
