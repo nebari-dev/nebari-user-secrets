@@ -251,7 +251,7 @@ func TestManagementRejectsOtherClient(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tok := userToken(t, "alice", tt.client)
+			tok := userToken(t, tt.client)
 			status, body := api.mustDo(t, http.MethodGet, "/api/v1/secrets", tok, nil)
 			if status != tt.wantStatus {
 				t.Fatalf("status = %d, want %d; body %s", status, tt.wantStatus, body)

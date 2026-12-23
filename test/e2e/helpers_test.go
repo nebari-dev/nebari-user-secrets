@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -50,10 +51,16 @@ const (
 	// tests request tokens from.
 	keycloakNS   = "e2e-keycloak"
 	keycloakHost = "keycloak." + keycloakNS + ".svc:8443"
-	issuer       = "https://" + keycloakHost + "/realms/nebari"
+	keycloakURL  = "https://" + keycloakHost
+	issuer       = keycloakURL + "/realms/nebari"
 	clientID     = "user-secrets-e2e"
 	tokenClient  = "kc-client"
-	realmFile    = "test/e2e/fixtures/keycloak/realm.json"
+
+	// The admin of fixtures/keycloak/keycloak.yaml and the user of realm.json.
+	keycloakAdmin         = "admin"
+	keycloakAdminPassword = "admin-e2e-password"
+	realmUser             = "alice"
+	realmUserPassword     = "alice-e2e-password"
 )
 
 // repoPath resolves a path relative to the repository root (tests run in
@@ -139,57 +146,29 @@ func mustRun(t *testing.T, timeout time.Duration, name string, args ...string) {
 	}
 }
 
-// realmPassword returns user's password from the realm fixture (a fixture
-// value, not a secret).
-func realmPassword(t *testing.T, user string) string {
-	t.Helper()
-	raw, err := os.ReadFile(repoPath(realmFile))
-	if err != nil {
-		t.Fatalf("read %s: %v", realmFile, err)
-	}
-	var realm struct {
-		Users []struct {
-			Username    string `json:"username"`
-			Credentials []struct {
-				Type  string `json:"type"`
-				Value string `json:"value"`
-			} `json:"credentials"`
-		} `json:"users"`
-	}
-	if err := json.Unmarshal(raw, &realm); err != nil {
-		t.Fatalf("decode %s: %v", realmFile, err)
-	}
-	for _, u := range realm.Users {
-		if u.Username != user {
-			continue
-		}
-		for _, c := range u.Credentials {
-			if c.Type == "password" {
-				return c.Value
-			}
-		}
-	}
-	t.Fatalf("%s has no password for user %s", realmFile, user)
-	return ""
-}
-
-// userToken returns an access token Keycloak issues to user for client by the
-// password grant, requested from inside the cluster (kubectl exec in
-// kc-client, trusting only the projected trust bundle).
-func userToken(t *testing.T, user, client string) string {
+// keycloakCurl runs curl in kc-client, which trusts only the projected trust
+// bundle, with stdin and args, and returns its output.
+func keycloakCurl(t *testing.T, stdin string, args ...string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	out, err := run(ctx, "kubectl", "-n", keycloakNS, "exec", tokenClient, "--",
-		"curl", "-sS", "--max-time", "20", "--cacert", "/etc/nebari/trust/"+bundleKey,
+	out, err := runStdin(ctx, stdin, "kubectl", append([]string{"-n", keycloakNS, "exec", "-i", tokenClient, "--",
+		"curl", "-sS", "--max-time", "20", "--cacert", "/etc/nebari/trust/" + bundleKey}, args...)...)
+	if err != nil {
+		t.Fatalf("curl in %s (run make e2e-up first): %v\n%s", tokenClient, err, out)
+	}
+	return out
+}
+
+// passwordGrant returns an access token realm issues to user for client.
+func passwordGrant(t *testing.T, realm, user, password, client string) string {
+	t.Helper()
+	out := keycloakCurl(t, "",
 		"--data-urlencode", "grant_type=password",
 		"--data-urlencode", "client_id="+client,
 		"--data-urlencode", "username="+user,
-		"--data-urlencode", "password="+realmPassword(t, user),
-		issuer+"/protocol/openid-connect/token")
-	if err != nil {
-		t.Fatalf("token request for %s/%s (run make e2e-up first): %v\n%s", user, client, err, out)
-	}
+		"--data-urlencode", "password="+password,
+		realm+"/protocol/openid-connect/token")
 	var resp struct {
 		AccessToken string `json:"access_token"`
 		Error       string `json:"error"`
@@ -202,6 +181,13 @@ func userToken(t *testing.T, user, client string) string {
 		t.Fatalf("no token for %s/%s: %s %s", user, client, resp.Error, resp.Description)
 	}
 	return resp.AccessToken
+}
+
+// userToken returns an access token Keycloak issues to the realm fixture's user
+// for client. A test that stores or resolves secrets uses freshUser instead.
+func userToken(t *testing.T, client string) string {
+	t.Helper()
+	return passwordGrant(t, issuer, realmUser, realmUserPassword, client)
 }
 
 // tokenSub returns the sub claim of tok (unverified: the test only reads its
@@ -225,21 +211,41 @@ func tokenSub(t *testing.T, tok string) string {
 	return c.Sub
 }
 
-// freshUser returns a management token and the subject for user, after
-// deleting user's owner record and status Secrets (what the store's Delete
-// removes), so the test starts from an empty record as a new user would. The
-// realm's users are fixed, so this replaces a fresh subject per test.
-func freshUser(t *testing.T, user string) (tok, sub string) {
+// freshUser creates a Keycloak user whose name starts with name and returns a
+// management token and the subject. Every call makes a new subject, so nothing
+// a replica remembers about an earlier test's user (it writes a delivery status
+// at most once a minute per user and app) reaches this test. The user's record
+// and status Secrets are deleted after the test.
+func freshUser(t *testing.T, name string) (tok, sub string) {
 	t.Helper()
-	tok = userToken(t, user, clientID)
-	sub = tokenSub(t, tok)
-	secrets := kube(t).CoreV1().Secrets(serviceNS)
-	for _, name := range []string{model.SecretName(sub), model.StatusSecretName(sub)} {
-		err := secrets.Delete(context.Background(), name, metav1.DeleteOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			t.Fatalf("delete %s/%s: %v", serviceNS, name, err)
-		}
+	user := name + "-" + strings.ToLower(rand.Text())
+	password := rand.Text()
+	// Keycloak refuses a password grant until email and both names are set.
+	body, err := json.Marshal(map[string]any{
+		"username": user, "enabled": true, "emailVerified": true, "email": user + "@example.com",
+		"firstName": name, "lastName": "E2e",
+		"credentials": []map[string]any{{"type": "password", "value": password, "temporary": false}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	admin := passwordGrant(t, keycloakURL+"/realms/master", keycloakAdmin, keycloakAdminPassword, "admin-cli")
+	if out := keycloakCurl(t, string(body), "-w", "%{http_code}", "-H", "Authorization: Bearer "+admin,
+		"-H", "Content-Type: application/json", "--data-binary", "@-",
+		keycloakURL+"/admin/realms/nebari/users"); out != "201" {
+		t.Fatalf("create user %s: %s, want 201", user, out)
+	}
+	tok = passwordGrant(t, issuer, user, password, clientID)
+	sub = tokenSub(t, tok)
+	t.Cleanup(func() {
+		secrets := kube(t).CoreV1().Secrets(serviceNS)
+		for _, n := range []string{model.SecretName(sub), model.StatusSecretName(sub)} {
+			err := secrets.Delete(context.Background(), n, metav1.DeleteOptions{})
+			if err != nil && !apierrors.IsNotFound(err) {
+				t.Errorf("delete %s/%s: %v", serviceNS, n, err)
+			}
+		}
+	})
 	return tok, sub
 }
 

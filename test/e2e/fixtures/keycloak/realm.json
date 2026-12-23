@@ -29,15 +29,6 @@
       "firstName": "Alice",
       "lastName": "E2e",
       "credentials": [{ "type": "password", "value": "alice-e2e-password", "temporary": false }]
-    },
-    {
-      "username": "bob",
-      "enabled": true,
-      "email": "bob@example.com",
-      "emailVerified": true,
-      "firstName": "Bob",
-      "lastName": "E2e",
-      "credentials": [{ "type": "password", "value": "bob-e2e-password", "temporary": false }]
     }
   ]
 }

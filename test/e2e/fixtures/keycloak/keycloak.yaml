@@ -47,6 +47,12 @@ spec:
           image: ${KEYCLOAK_IMAGE}
           args: ["start-dev", "--import-realm"]
           env:
+            # The tests create a user each with this login (keycloakAdmin in
+            # test/e2e/helpers_test.go). A fixture value, not a secret.
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              value: admin
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              value: admin-e2e-password
             - name: KC_HOSTNAME
               value: https://keycloak.e2e-keycloak.svc:8443
             - name: KC_HOSTNAME_STRICT
