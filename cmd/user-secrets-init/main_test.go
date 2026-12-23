@@ -152,6 +152,10 @@ func TestInitMain(t *testing.T) {
 				t.Fatalf("stderr leaks the token: %s", stderr.String())
 			}
 
+			if tt.stuckOld && !strings.Contains(stderr.String(), "record failure: secret files not removed") {
+				t.Fatalf("stderr does not say the files are left: %s", stderr.String())
+			}
+
 			status, statusErr := os.ReadFile(filepath.Join(dir, ".status"))
 			if tt.wantStatus == "" {
 				if statusErr == nil {

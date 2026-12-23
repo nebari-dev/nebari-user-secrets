@@ -349,9 +349,9 @@ func TestFetchStatusWriteFailure(t *testing.T) {
 		setup func(t *testing.T) string // returns the delivery dir
 	}{
 		{name: "dir missing", setup: func(t *testing.T) string { return filepath.Join(t.TempDir(), "gone") }},
-		{name: "status rename fails after the files are written", setup: func(t *testing.T) string {
+		{name: "status cannot be removed", setup: func(t *testing.T) string {
 			d := t.TempDir()
-			// A non-empty directory at .status makes the rename onto it fail.
+			// A non-empty directory cannot be removed as a file.
 			if err := os.MkdirAll(filepath.Join(d, ".status", "x"), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -368,7 +368,7 @@ func TestFetchStatusWriteFailure(t *testing.T) {
 				t.Fatalf("status = %q ok = %v err = %v", status, ok, err)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "NEBARI_SECRET_A")); err == nil {
-				t.Fatal("secret file left behind after a failed status write")
+				t.Fatal("secret file written although the directory was not cleared")
 			}
 		})
 	}
