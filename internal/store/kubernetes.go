@@ -26,6 +26,9 @@ const (
 	statusKey   = "status.json"
 
 	deliveryInterval = time.Minute
+
+	// listPage keeps a page of full-size records well inside the memory limit.
+	listPage = 25
 )
 
 type deliveryKey struct{ sub, app string }
@@ -262,7 +265,7 @@ func isRecord(sec corev1.Secret) bool {
 func (s *KubernetesSecretStore) AnyRecords(ctx context.Context) (bool, error) {
 	ctx, sp := span(ctx, "AnyRecords")
 	defer sp.End()
-	opts := metav1.ListOptions{Limit: 100}
+	opts := metav1.ListOptions{Limit: listPage}
 	for {
 		l, err := s.secrets().List(ctx, opts)
 		if err != nil {
@@ -286,7 +289,7 @@ func (s *KubernetesSecretStore) ListOwners(ctx context.Context) ([]string, error
 	ctx, sp := span(ctx, "ListOwners")
 	defer sp.End()
 	var subs []string
-	opts := metav1.ListOptions{Limit: 100}
+	opts := metav1.ListOptions{Limit: listPage}
 	for {
 		l, err := s.secrets().List(ctx, opts)
 		if err != nil {

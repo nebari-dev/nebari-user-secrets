@@ -33,6 +33,9 @@ const (
 
 	// cacheMaxAge bounds how long a process trusts a key after it was retired.
 	cacheMaxAge = time.Minute
+	// refreshTimeout bounds a refresh, and is the pause before a failed one is
+	// tried again.
+	refreshTimeout = 5 * time.Second
 )
 
 // RecordLister reports whether any owner record exists.
@@ -282,7 +285,9 @@ func (k *KubernetesKEK) lookup(id string) ([]byte, bool) {
 
 // refresh re-reads the Secret when the cache is older than cacheMaxAge, so a
 // retired key stops opening records here too. If the read fails the cache stays:
-// values must keep opening while the Secret or the Kubernetes API is away.
+// values must keep opening while the Secret or the Kubernetes API is away. The
+// read outlives the caller, who could otherwise keep a retired key in use by
+// dropping connections.
 func (k *KubernetesKEK) refresh(ctx context.Context) {
 	now := k.Now()
 	k.mu.Lock()
@@ -291,10 +296,18 @@ func (k *KubernetesKEK) refresh(ctx context.Context) {
 		k.checked = now
 	}
 	k.mu.Unlock()
-	if stale {
-		if _, _, err := k.load(ctx); err != nil {
-			trace.SpanFromContext(ctx).RecordError(err)
+	if !stale {
+		return
+	}
+	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancel()
+	if _, _, err := k.load(lctx); err != nil {
+		trace.SpanFromContext(ctx).RecordError(err)
+		k.mu.Lock()
+		if k.checked.Equal(now) { // no other read has succeeded since
+			k.checked = now.Add(refreshTimeout - cacheMaxAge)
 		}
+		k.mu.Unlock()
 	}
 }
 

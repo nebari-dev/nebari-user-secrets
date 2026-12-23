@@ -15,7 +15,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -422,6 +424,84 @@ func TestRetiredKeyStopsOpening(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A caller who drops the connection must not stop the refresh, and a refresh that
+// failed is tried again soon, not a minute later.
+func TestRefreshOutlivesCallerAndRetries(t *testing.T) {
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		fails bool // the refresh at cacheMaxAge fails
+		after time.Duration
+		want  error
+	}{
+		{name: "caller gone", want: ErrKEKUnavailable},
+		{name: "failed, before the pause ends", fails: true, after: refreshTimeout - time.Second},
+		{name: "failed, tried again", fails: true, after: refreshTimeout, want: ErrKEKUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset(kekSecret(settledID, map[string][]byte{"ka": key32(1), settledID: key32(2)}))
+			now, down := start, false
+			k := NewKubernetesKEK(ctxClient{cs}, "ns", fakeLister{}, &fakeAudit{})
+			k.Now = func() time.Time { return now }
+			if err := k.Bootstrap(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cs.CoreV1().Secrets("ns").Update(context.Background(),
+				kekSecret(settledID, map[string][]byte{settledID: key32(2)}), metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return down, nil, errors.New("down")
+			})
+			ct, err := WrapWithKey(key32(1), key32(9), "s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := model.WrappedKey{KEKID: "ka", Ciphertext: ct}
+			gone, cancel := context.WithCancel(context.Background())
+			cancel()
+			now, down = start.Add(cacheMaxAge), tc.fails
+			_, err = k.Unwrap(gone, w, "s")
+			if tc.fails {
+				if err != nil {
+					t.Fatalf("a failed refresh must keep the cache: %v", err)
+				}
+				now, down = now.Add(tc.after), false
+				_, err = k.Unwrap(gone, w, "s")
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			// Tell a refreshed cache from a read that failed for the caller.
+			if _, held := k.lookup("ka"); held != (tc.want == nil) {
+				t.Errorf("retired key held = %v", held)
+			}
+		})
+	}
+}
+
+// ctxClient is a fake clientset whose Secret reads fail on an ended context, as
+// the real client's do.
+type ctxClient struct{ kubernetes.Interface }
+
+func (c ctxClient) CoreV1() corev1client.CoreV1Interface { return ctxCore{c.Interface.CoreV1()} }
+
+type ctxCore struct{ corev1client.CoreV1Interface }
+
+func (c ctxCore) Secrets(ns string) corev1client.SecretInterface {
+	return ctxSecrets{c.CoreV1Interface.Secrets(ns)}
+}
+
+type ctxSecrets struct{ corev1client.SecretInterface }
+
+func (s ctxSecrets) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.Secret, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.SecretInterface.Get(ctx, name, o)
 }
 
 func TestLivePrimary(t *testing.T) {

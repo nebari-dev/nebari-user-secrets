@@ -254,13 +254,17 @@ func (s *SecretService) upsertOnce(ctx context.Context, u model.Principal, in Up
 func (s *SecretService) Delete(ctx context.Context, u model.Principal, name string) error {
 	ctx, sp := span(ctx, "Delete")
 	defer sp.End()
+	conflicted := false
 	for range maxAttempts {
 		err := s.deleteOnce(ctx, u, name)
 		if errors.Is(err, store.ErrConflict) {
+			conflicted = true
 			continue
 		}
 		if err != nil {
-			if errors.Is(err, store.ErrUnconfirmed) {
+			// Gone after a conflict: the client library resends a write whose
+			// answer was an error, so our own first attempt may have landed.
+			if errors.Is(err, store.ErrUnconfirmed) || (conflicted && errors.Is(err, ErrNotFound)) {
 				s.audit.SecretWrite(ctx, u.Sub, u.Sub, name, "delete_unconfirmed")
 			}
 			err = s.checkOpened(ctx, u.Sub, name, err)

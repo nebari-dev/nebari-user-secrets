@@ -454,6 +454,37 @@ func TestWriteAuditedWhenCallerLeaves(t *testing.T) {
 	}
 }
 
+// client-go resends a write that was answered with an error, so a delete that
+// landed can come back as a conflict and then as not found.
+func TestDeleteResentIsAudited(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, nil)
+	if _, _, err := e.svc.Upsert(ctx, alice, UpsertInput{Name: "s", Value: []byte("v")}); err != nil {
+		t.Fatal(err)
+	}
+	e.audit.events = nil
+	e.svc.store = landsThenConflicts{e.st}
+	if err := e.svc.Delete(ctx, alice, "s"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if want := (writeEvent{alice.Sub, alice.Sub, "s", "delete_unconfirmed"}); len(e.audit.events) != 1 || e.audit.events[0] != want {
+		t.Fatalf("events %+v, want %+v", e.audit.events, want)
+	}
+	e.audit.events = nil
+	if err := e.svc.Delete(ctx, alice, "s"); !errors.Is(err, ErrNotFound) || len(e.audit.events) != 0 {
+		t.Fatalf("a secret that was never there: err %v, events %+v", err, e.audit.events)
+	}
+}
+
+type landsThenConflicts struct{ store.SecretStore }
+
+func (l landsThenConflicts) Put(ctx context.Context, rec *model.OwnerRecord, v string) (string, error) {
+	if _, err := l.SecretStore.Put(ctx, rec, v); err != nil {
+		return "", err
+	}
+	return "", store.ErrConflict
+}
+
 // leavingCaller cancels the caller's context as a write starts.
 type leavingCaller struct {
 	store.SecretStore
