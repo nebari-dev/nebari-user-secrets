@@ -292,7 +292,7 @@ func execResolve(t *testing.T, pod, token string) resolveResult {
 func readyForPods(t *testing.T) ([]replica, string) {
 	t.Helper()
 	reps := guardReplicas(t)
-	tok := userToken(t, "alice", clientID)
+	tok := userToken(t, clientID)
 	waitGuard(t, reps, tok, stateVerified, baselineTimeout)
 	waitPastVerifiedSince(t)
 	return reps, tok
@@ -679,8 +679,6 @@ func TestResolveDeniedAudit(t *testing.T) {
 	readyForPods(t)
 	start := time.Now().Add(-2 * time.Second)
 	api := mgmtClient(t)
-	// bob, not alice: the test before this one resolves alice's secrets, and
-	// its secret_read lines may fall inside the 2 s margin before start.
 	mgmtTok, sub := freshUser(t, "bob")
 	one := newSecret("audit_one", bind(consumerApp, "AUDIT_ONE"))
 	two := newSecret("audit_two", bind(consumerApp, "AUDIT_TWO"))

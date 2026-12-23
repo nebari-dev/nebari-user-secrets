@@ -238,7 +238,7 @@ func restoreBundle(t *testing.T) time.Time {
 // (watch path); re-applying the bundle makes it verified again.
 func TestGuardFailClosed(t *testing.T) {
 	reps := guardReplicas(t)
-	tok := userToken(t, "alice", clientID)
+	tok := userToken(t, clientID)
 
 	_, gs := waitGuard(t, reps, tok, stateVerified, baselineTimeout)
 	for i, r := range reps {
@@ -262,7 +262,7 @@ func TestGuardFailClosed(t *testing.T) {
 // the 30 s margin.
 func TestGuardVerifiedSinceMoves(t *testing.T) {
 	reps := guardReplicas(t)
-	tok := userToken(t, "alice", clientID)
+	tok := userToken(t, clientID)
 
 	waitGuard(t, reps, tok, stateVerified, baselineTimeout)
 	before := guardStateVerifiedSince(t)
@@ -355,7 +355,7 @@ func TestMissingConfigMapLeavesClusterWorking(t *testing.T) {
 	ctx := context.Background()
 	cs := kube(t)
 	reps := guardReplicas(t)
-	tok := userToken(t, "alice", clientID)
+	tok := userToken(t, clientID)
 
 	waitGuard(t, reps, tok, stateVerified, baselineTimeout)
 	t.Cleanup(func() {
