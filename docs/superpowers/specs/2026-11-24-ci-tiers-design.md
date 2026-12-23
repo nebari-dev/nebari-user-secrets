@@ -161,11 +161,11 @@ One file, `ci/pins.env`, `KEY=value` lines with a comment per pin giving its sou
 | `GO_BUILDER_IMAGE` | golang:1.26.12@sha256:<digest> (Task 28's carry-forward lands here) |
 | `PAUSE_IMAGE` | registry.k8s.io/pause:3.10@sha256:ee6521f2... |
 | `CURL_IMAGE` | curl image by digest, for in-cluster HTTP from `setup.sh` and the e2e helpers (added in Task 24) |
-| `DEPLOY_ACTION_REF` | v0.3.0 (nebari-dev/deploy-nebari-action; documentation only, see below) |
+| `DEPLOY_ACTION_REF` | the commit of nebari-dev/deploy-nebari-action v0.3.0 (documentation only, see below) |
 
 Every image, archive and manifest above also has its digest or checksum in the file, so an upstream that moves a tag cannot change what CI runs. The policy matrix takes its node images from `POLICY_NODE_IMAGES`.
 
-Readers: `test/e2e/setup.sh`, `test/policy/run-all.sh`, `test/policy/run.sh` and `hack/kind.sh` load it through `ci/load-pins.sh`, which exports each line as literal text (bash cannot `source` an unquoted value with spaces, such as `POLICY_K8S_VERSIONS`, and quoting would leak quotes into Make and `$GITHUB_ENV`); the Makefile `include`s it; workflows load it into `$GITHUB_ENV` in their first step; the Dockerfile takes `GO_BUILDER_IMAGE` as a build arg from the Makefile. Two pins cannot be read from a file: the Go constant `guard.PauseImage` and the `uses:` refs in workflows (GitHub does not template `uses:`). For these, Tier 1's catalog test asserts that the constant equals `PAUSE_IMAGE`, that the Dockerfile's `ARG GO_BUILDER_IMAGE` default equals the pin, and that every `nebari-dev/deploy-nebari-action` ref in the workflows equals `DEPLOY_ACTION_REF`.
+Readers: `test/e2e/setup.sh`, `test/policy/run-all.sh`, `test/policy/run.sh` and `hack/kind.sh` load it through `ci/load-pins.sh`, which exports each line as literal text (bash cannot `source` an unquoted value with spaces, such as `POLICY_K8S_VERSIONS`, and quoting would leak quotes into Make and `$GITHUB_ENV`); the Makefile `include`s it; workflows load it into `$GITHUB_ENV` in their first step; the Dockerfile takes `GO_BUILDER_IMAGE` as a build arg from the Makefile. Three pins cannot be read from a file: the Go constant `guard.PauseImage`, the Dockerfile's runtime image and the `uses:` refs in workflows (GitHub does not template `uses:`). For these, Tier 1's catalog test asserts that the constant equals `PAUSE_IMAGE`, that the Dockerfile's `ARG GO_BUILDER_IMAGE` default equals the pin, and that every `nebari-dev/deploy-nebari-action` ref in the workflows equals `DEPLOY_ACTION_REF`.
 
 ## Job summaries
 
@@ -246,7 +246,7 @@ Promoted wording: **Bash cluster harnesses behind Make targets:** cluster test h
 | Consumed: NIC root App-of-Apps reads `apps/*.yaml` in the GitOps dir | unchanged (implicit) | nebari-infrastructure-core | test/journeys/register-app.sh, test/journeys/gitops | `gh api repos/nebari-dev/nebari-infrastructure-core/contents/pkg/argocd/templates/apps/root.yaml?ref=<tag>` | no | register-app.sh writes to it |
 | Consumed: NIC cluster CA and trust bundle | unchanged | nebari-infrastructure-core | chart, Tier 2 fixtures, Tier 3 | docs/architecture/contracts.md "Consumed: NIC cluster CA and trust bundle" | n/a | Tier 3 is the first test against a real NIC |
 
-**Pins file.** Promises one line per pin, `KEY=value`, values without spaces except `POLICY_K8S_VERSIONS` (space-separated), comments with `#`. Bash readers load it with `ci/load-pins.sh` (literal export, never `source`), Make `include`s it, and workflows append it with `grep -v '^#' >> $GITHUB_ENV`. A missing key is a reader error, never a silent default.
+**Pins file.** Promises one line per pin, `KEY=value`, values without spaces except `POLICY_K8S_VERSIONS` and `POLICY_NODE_IMAGES` (space-separated), comments with `#`. Bash readers load it with `ci/load-pins.sh` (literal export, never `source`), Make `include`s it, and workflows append it with `grep -v '^#' >> $GITHUB_ENV`. A missing key is a reader error, never a silent default.
 
 **Journey catalog.** Promises the schema below. The catalog test is its validator; a malformed catalog fails Tier 1.
 

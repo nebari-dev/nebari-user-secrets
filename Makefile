@@ -58,7 +58,7 @@ e2e-test:
 # it up): needs KUBECONFIG, NEBARI_DOMAIN, KEYCLOAK_ISSUER, JOURNEY_USER and
 # JOURNEY_PASSWORD (test/journeys/seed-keycloak.sh writes the last two).
 journeys-test:
-	go test -tags journeys ./test/journeys -v -count=1 -timeout 30m
+	SOCAT_IMAGE=$(SOCAT_IMAGE) go test -tags journeys ./test/journeys -v -count=1 -timeout 30m
 
 # Manual drift check of the vendored NIC templates against nebari-infrastructure-core
 # at NIC_REF (needs gh). Not a CI gate.

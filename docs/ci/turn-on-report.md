@@ -2,6 +2,8 @@
 
 Written 2026-11-26 for the decision to change the `main` ruleset. Nothing described here has been turned on: the ruleset in the appendix was read before and after Slices 7 and 8 and is unchanged. Every number below is labelled with the run it came from.
 
+**Update 2026-12-23:** NIC v0.19.0 (2026-11-30) was the first release with nebari-infrastructure-core#787, so the gate now decides `BLOCKING`: a failing Tier 3 run fails the job, and the merge queue waits for it. The queue's check timeout below is raised from 60 to 100 minutes, above the job's own limit of 90.
+
 ## Merge queue
 
 **Available:** yes. The repository is public, and a merge queue is a ruleset rule on `main`.
@@ -22,7 +24,7 @@ Written 2026-11-26 for the decision to change the `main` ruleset. Nothing descri
       {"context": "tier2-policy (v1.34.3)"},
       {"context": "tier3"}
     ]}},
-    {"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 2, "min_entries_to_merge": 1, "max_entries_to_merge": 5, "min_entries_to_merge_wait_minutes": 5, "grouping_strategy": "ALLGREEN", "check_response_timeout_minutes": 60}}
+    {"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 2, "min_entries_to_merge": 1, "max_entries_to_merge": 5, "min_entries_to_merge_wait_minutes": 5, "grouping_strategy": "ALLGREEN", "check_response_timeout_minutes": 100}}
   ]
 }
 ```
@@ -30,7 +32,7 @@ Written 2026-11-26 for the decision to change the `main` ruleset. Nothing descri
 - **Checks:** the five Tier 1 and Tier 2 checks, which run on `pull_request` and `merge_group`, and `tier3`. `tier3` reports skipped on pull requests. In the merge queue it passes with a skip note (unless the gate itself cannot reach the GitHub API, see the risks under Tier 3) until a NIC release contains nebari-infrastructure-core#787, and then it deploys and blocks by itself (no ruleset change needed at that point). GitHub requires `merge_group` triggers for every required check, or the queue waits for a check that never reports ([managing a merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#triggering-merge-group-checks-with-github-actions)); `ci.yml` and `journeys.yml` both have it.
 - **Build concurrency 2, group size 1 to 5, 5-minute wait:** from the throughput section below.
 - **`ALLGREEN`** ("only merge non-failing pull requests"): every PR in a group must pass, so one bad PR does not ride in on a passing group.
-- **Check timeout 60 minutes:** above Tier 3's 90-minute job limit would be safer once Tier 3 runs in the queue; 60 covers every measured run (the slowest Tier 3 job was 29 min 6 s, the failed NIC deploy below). Revisit when Tier 3 starts blocking.
+- **Check timeout 100 minutes:** above Tier 3's 90-minute job limit, so the queue never gives up on a run that can still pass. The slowest measured Tier 3 job was 29 min 6 s, the failed NIC deploy below.
 
 ## Stacking
 

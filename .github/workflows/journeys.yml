@@ -39,13 +39,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Load pins
         # Versions come from ci/pins.env, the only place they are written.
-        run: grep -v '^#' ci/pins.env | grep . >> "$GITHUB_ENV"
-      - uses: actions/setup-go@v5
+        # load-pins.sh refuses a line that is not a pin, before any is exported here.
+        run: |
+          source ci/load-pins.sh
+          grep -v '^#' ci/pins.env | grep . >> "$GITHUB_ENV"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
       - name: Resolve the NIC release
         id: gate
         env:
@@ -82,7 +88,7 @@ jobs:
         id: deploy
         if: steps.run.outputs.run == 'true'
         continue-on-error: ${{ steps.gate.outputs.blocking != 'true' }}
-        uses: nebari-dev/deploy-nebari-action@v0.3.0
+        uses: nebari-dev/deploy-nebari-action@13484a5f9f42f8378b88d4426d3b0244522e347d # v0.3.0
         with:
           config: test/journeys/nic-config.yaml
           # Always the gate's release tag; the action downloads that release.
@@ -237,7 +243,7 @@ jobs:
           args=(--tier 3 --commit "$COMMIT" --queue-head "$QUEUE_HEAD" --queue-base "$QUEUE_BASE"
             --results journeys.json --nic-tag "$NIC_TAG" --nic-commit "$NIC_COMMIT")
           if [[ "$BLOCKING" == true ]]; then
-            args+=(--blocking)
+            args+=(--blocking --require-pass)
           fi
           if [[ "$RUN" == false ]]; then
             args+=(--note "Tier 3 skipped in the merge queue: NIC $NIC_TAG does not contain #787 (non-blocking)")

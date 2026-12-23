@@ -142,19 +142,12 @@ var pinKeys = []string{
 // the 40-hex NIC commit. go.mod and go.sum are excluded because module
 // versions are a different namespace that can collide with these. Values
 // holding several versions (POLICY_K8S_VERSIONS) are checked word by word.
-// DEPLOY_ACTION_REF (v0.3.0) is left out: it is too generic to scan for, and
-// its only legitimate copies, the workflow uses: refs, are cross-checked below.
+// DEPLOY_ACTION_REF is left out because its only legitimate copies, the
+// workflow uses: refs, are cross-checked below.
 // GO_VERSION is part of GO_BUILDER_IMAGE, which is checked.
-var copyCheckedKeys = []string{
-	"GOLANGCI_LINT_VERSION", "HELM_VERSION", "KIND_VERSION", "KIND_NODE_IMAGE", "POLICY_K8S_VERSIONS",
-	"CALICO_VERSION", "GATEWAY_API_VERSION", "CERT_MANAGER_VERSION", "TRUST_MANAGER_VERSION",
-	"NIC_FIXTURES_REF", "NIC_REQUIRED_COMMIT", "KEYCLOAK_IMAGE", "CURL_IMAGE", "GO_BUILDER_IMAGE",
-	"PAUSE_IMAGE", "CALICO_SHA256", "GATEWAY_API_SHA256", "RUNTIME_IMAGE", "SOCAT_IMAGE",
-	"HELM_SHA256", "POLICY_NODE_IMAGES", "CALICO_CNI_DIGEST", "CALICO_KUBE_CONTROLLERS_DIGEST", "CALICO_NODE_DIGEST",
-	"CERT_MANAGER_CHART_SHA256", "CERT_MANAGER_ACMESOLVER_DIGEST", "CERT_MANAGER_CAINJECTOR_DIGEST",
-	"CERT_MANAGER_CONTROLLER_DIGEST", "CERT_MANAGER_STARTUPAPICHECK_DIGEST", "CERT_MANAGER_WEBHOOK_DIGEST",
-	"TRUST_MANAGER_CHART_SHA256", "TRUST_MANAGER_DIGEST", "TRUST_MANAGER_PACKAGE_DIGEST",
-}
+var copyCheckedKeys = slices.DeleteFunc(slices.Clone(pinKeys), func(k string) bool {
+	return k == "DEPLOY_ACTION_REF" || k == "GO_VERSION"
+})
 
 // crossChecked are the sources that cannot read ci/pins.env and so hold their
 // own copy, which TestPinsMatchSources compares with the pin.
@@ -439,6 +432,12 @@ func repoPins(t *testing.T, root string) catalog.Pins {
 func TestWorkflowsArePinned(t *testing.T) {
 	root := repoRoot(t)
 	pins := repoPins(t, root)
+	t.Run("a blocking tier 3 requires its checks to pass", func(t *testing.T) {
+		b := workflowFiles(t, root)[".github/workflows/journeys.yml"]
+		if n := bytes.Count(b, []byte("args+=(--blocking --require-pass)")); n != 1 {
+			t.Errorf("journeys.yml passes --require-pass with --blocking %d times, want 1", n)
+		}
+	})
 	t.Run("a node image for every policy version", func(t *testing.T) {
 		images := strings.Fields(pins["POLICY_NODE_IMAGES"])
 		versions := strings.Fields(pins["POLICY_K8S_VERSIONS"])
@@ -542,6 +541,7 @@ func TestUnpinnedSteps(t *testing.T) {
 	setup := func(with string) string { return "- uses: actions/setup-go" + sha + "\n  with: {" + with + "}" }
 	tests := []struct {
 		name, steps string
+		job         string // a line of the job itself
 		want        string // in the only finding; empty means none
 	}{
 		{name: "pinned", steps: setup("cache: false, go-version: '${{ env.GO_VERSION }}'")},
@@ -560,7 +560,7 @@ func TestUnpinnedSteps(t *testing.T) {
 		{name: "lint without a version",
 			steps: "- uses: golangci/golangci-lint-action" + sha + "\n  with: {skip-cache: true}",
 			want:  "without version"},
-		{name: "job container", steps: "- run: x\n\bcontainer: golang:1.26", want: "container and services"},
+		{name: "job container", steps: "- run: x", job: "container: golang:1.26", want: "container and services"},
 		{name: "cache action", steps: "- uses: actions/cache/restore" + sha, want: "restores a cache"},
 		{name: "literal Go version", steps: setup("cache: false, go-version: 1.26"), want: "go-version: 1.26"},
 		{name: "no Go version", steps: setup("cache: false"), want: "without go-version"},
@@ -569,8 +569,8 @@ func TestUnpinnedSteps(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wf := "jobs:\n  x:\n    steps:\n      " + strings.ReplaceAll(tt.steps, "\n", "\n      ") + "\n"
-			wf = strings.ReplaceAll(wf, "      \b", "    ") // \b starts a line of the job itself
+			wf := "jobs:\n  x:\n    " + tt.job + "\n    steps:\n      " +
+				strings.ReplaceAll(tt.steps, "\n", "\n      ") + "\n"
 			got := unpinnedSteps([]byte(wf), catalog.Pins{"GO_VERSION": "9.9.9"})
 			if tt.want == "" && len(got) == 0 {
 				return

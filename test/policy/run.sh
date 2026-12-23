@@ -7,6 +7,7 @@ K="kubectl"
 source ../../ci/load-pins.sh || exit 1
 export KUBECONFIG=$PWD/kubeconfig
 PAUSE=$PAUSE_IMAGE
+OTHER_IMAGE=${PAUSE%%:*}@${PAUSE#*@} # the same image under another name
 PASS=0; FAIL=0
 
 expect() { # expect allow|deny <name> <msg-substring-or-empty> -- cmd...
@@ -112,9 +113,9 @@ expect deny "change sub via pods/status (admin)" "immutable" -- \
 expect allow "unrelated annotation change on labelled pod (admin)" "" -- \
   $K -n hub-ns annotate pod nb-a example.com/other=1 --overwrite
 expect deny "image patch on labelled pod (admin)" "spec of a labelled pod is immutable" -- \
-  $K -n hub-ns set image pod/nb-a c=registry.k8s.io/pause:3.9
+  $K -n hub-ns set image pod/nb-a "c=$OTHER_IMAGE"
 expect allow "image patch on unlabelled pod (admin, control)" "" -- \
-  $K -n hub-ns set image pod/plain-1 c=registry.k8s.io/pause:3.9
+  $K -n hub-ns set image pod/plain-1 "c=$OTHER_IMAGE"
 expect deny "ephemeral container on labelled pod (admin)" "ephemeral containers" -- \
   $K -n hub-ns debug nb-a --image=$PAUSE --attach=false -q
 

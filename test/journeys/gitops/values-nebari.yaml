@@ -19,6 +19,11 @@ keycloak:
   # fetch them (NIC writer.go KeycloakServiceURL; the landing webapi and the
   # Longhorn SecurityPolicy remoteJWKS). Tokens carry the external issuer,
   # which the Application sets in keycloak.issuers.
+  # NIC serves them in the cluster on plain http only, which the chart accepts
+  # only with this opt-in. A real install should pass the public https URL; the
+  # selfsigned certificate and nebari.local name of this throwaway cluster do
+  # not resolve from a pod.
+  allowPlaintextJWKS: true
   jwksURL: http://keycloak-keycloakx-http.keycloak.svc.cluster.local:8080/realms/nebari/protocol/openid-connect/certs
   # The public client test/journeys/seed-keycloak.sh creates for the journey
   # user's password grant (the token's azp).

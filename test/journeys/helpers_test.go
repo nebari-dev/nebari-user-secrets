@@ -2,7 +2,7 @@
 
 // Package journeys drives the chart installed through Argo CD on a real
 // Nebari: the Tier 3 deployment of .github/workflows/journeys.yml. It reads
-// KUBECONFIG, NEBARI_DOMAIN, KEYCLOAK_ISSUER (the nebari realm's issuer, the
+// SOCAT_IMAGE (ci/pins.env), KUBECONFIG, NEBARI_DOMAIN, KEYCLOAK_ISSUER (the nebari realm's issuer, the
 // value of the chart's keycloak.issuers) and JOURNEY_USER/JOURNEY_PASSWORD
 // (written by test/journeys/seed-keycloak.sh) from the environment.
 package journeys
@@ -58,7 +58,6 @@ const (
 	// Service does not select it.
 	landingNS    = "nebari-system"
 	landingProxy = "journeys-landing-proxy"
-	socatImage   = "alpine/socat:1.8.1.1"
 
 	// NIC's Keycloak Service (pkg/argocd/writer.go KeycloakServiceURL) and the
 	// client and app the journeys use.
@@ -296,7 +295,7 @@ func ensureLandingProxy(t *testing.T) {
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{
 				Name:  "socat",
-				Image: socatImage,
+				Image: mustEnv(t, "SOCAT_IMAGE"), // ci/pins.env
 				Args:  []string{"TCP-LISTEN:8444,fork,reuseaddr", "TCP:" + serviceHost + ":8444"},
 				Ports: []corev1.ContainerPort{{ContainerPort: 8444}},
 			}},
