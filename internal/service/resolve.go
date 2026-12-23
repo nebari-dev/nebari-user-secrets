@@ -54,6 +54,7 @@ func (s *SecretService) Resolve(ctx context.Context, c model.PodClaim, g model.G
 			}
 			if model.ValidSuffix(b.Env) {
 				picked = append(picked, resolvedEntry{env: model.DeliveredName(b.Env), entry: e})
+				break // validate allows one binding per app; never open a value twice
 			}
 		}
 	}

@@ -67,13 +67,13 @@ func NewPodVerifier(r TokenReviewer, p PodGetter, reg Registry) *PodVerifier {
 	return &PodVerifier{reviewer: r, pods: p, reg: reg}
 }
 
-// Verify validates a pod-bound ServiceAccount token. On not_registered it
-// returns the claim built so far with the error. On pod_missing, uid_mismatch
-// and not_annotated it returns a claim holding only the pod identity for the
-// audit line: namespace, pod name and ServiceAccount from the TokenReview, and
-// the UID only once it matched the pod; sub and app stay empty, and callers
-// must not resolve or record status with it. On every other failure the claim
-// is zero.
+// Verify validates a pod-bound ServiceAccount token. On not_registered it returns
+// the claim built so far with the error. On pod_missing, uid_mismatch,
+// not_annotated and a pod that could not be read it returns a claim holding only
+// the pod identity for the audit line: namespace, pod name and ServiceAccount
+// from the TokenReview, and the UID only once it matched the pod; sub and app
+// stay empty, and callers must not resolve or record status with it. On every
+// other failure the claim is zero.
 func (v *PodVerifier) Verify(ctx context.Context, bearer string) (_ model.PodClaim, err error) {
 	ctx, sp := otel.Tracer("nebari-user-secrets").Start(ctx, "podidentity.Verify")
 	defer sp.End()
@@ -105,7 +105,7 @@ func (v *PodVerifier) Verify(ctx context.Context, bearer string) (_ model.PodCla
 	case apierrors.IsNotFound(gerr):
 		return seen, deny(ReasonPodGone, http.StatusForbidden)
 	case gerr != nil:
-		return model.PodClaim{}, deny(ReasonKubeDown, http.StatusServiceUnavailable)
+		return seen, deny(ReasonKubeDown, http.StatusServiceUnavailable)
 	}
 	if string(pod.UID) != uid || pod.Spec.ServiceAccountName != sa {
 		return seen, deny(ReasonUID, http.StatusForbidden)

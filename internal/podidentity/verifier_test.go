@@ -109,7 +109,7 @@ func TestPodVerifier(t *testing.T) {
 		{name: "non SA username", bearer: "t", st: mutStatus(func(s *authenticationv1.TokenReviewStatus) { s.User.Username = "alice" }), pod: goodPod(), registered: true, wantReason: "not_pod_bound", wantStatus: 401},
 		{name: "review api error", bearer: "t", revErr: errors.New("boom"), pod: goodPod(), registered: true, wantReason: "kubernetes_unavailable", wantStatus: 503},
 		{name: "pod missing", bearer: "t", st: goodStatus(), podErr: notFound, registered: true, wantReason: "pod_missing", wantStatus: 403, wantClaim: seen},
-		{name: "get pod api error", bearer: "t", st: goodStatus(), podErr: errors.New("boom"), registered: true, wantReason: "kubernetes_unavailable", wantStatus: 503},
+		{name: "get pod api error", bearer: "t", st: goodStatus(), podErr: errors.New("boom"), registered: true, wantReason: "kubernetes_unavailable", wantStatus: 503, wantClaim: seen},
 		{name: "uid differs", bearer: "t", st: goodStatus(), pod: mutPod(func(p *corev1.Pod) { p.UID = "other" }), registered: true, wantReason: "uid_mismatch", wantStatus: 403, wantClaim: seen},
 		{name: "SA mismatch", bearer: "t", st: goodStatus(), pod: mutPod(func(p *corev1.Pod) { p.Spec.ServiceAccountName = "evil" }), registered: true, wantReason: "uid_mismatch", wantStatus: 403, wantClaim: seen},
 		{name: "unlabelled", bearer: "t", st: goodStatus(), pod: mutPod(func(p *corev1.Pod) { p.Labels = nil }), registered: true, wantReason: "not_annotated", wantStatus: 403, wantClaim: seenUID},

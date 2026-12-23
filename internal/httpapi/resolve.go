@@ -25,6 +25,7 @@ const (
 	reasonPredatesGuard    = "pod_predates_guard"
 	reasonKEKUnavailable   = "kek_unavailable"
 	reasonDecryptFailed    = "decrypt_failed"
+	reasonResolveBusy      = "resolve_busy"
 )
 
 // PodClaimVerifier turns a projected ServiceAccount token into a pod claim.
@@ -38,7 +39,6 @@ type PodClaimVerifier interface {
 type GuardAllower interface {
 	Allows() (model.GuardMode, bool)
 	Trusts(created time.Time) (mode model.GuardMode, allowed, after bool)
-	State() guard.GuardState
 }
 
 // Resolver is the part of *service.SecretService the resolve handler uses.
@@ -57,6 +57,11 @@ type resolveHandler struct {
 	log *slog.Logger
 	// timeout bounds token verification, the pod read and the record read.
 	timeout time.Duration
+	// slots holds one token per resolve that is reading, decrypting or
+	// encoding a record; slotWait is how long a resolve waits for a free slot
+	// before it is answered 503 resolve_busy.
+	slots    chan struct{}
+	slotWait time.Duration
 }
 
 // NewResolveHandler returns the resolve API: POST /api/v1/resolve with a
@@ -69,7 +74,15 @@ func NewResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.A
 // given, so tests can shorten it.
 func newResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.AuditSink, log *slog.Logger,
 	timeout time.Duration) http.Handler {
-	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout}
+	return newResolveHandlerCapped(v, s, g, a, log, timeout, maxResolvesInFlight, resolveSlotWait)
+}
+
+// newResolveHandlerCapped is newResolveHandler with the in-flight cap and the
+// slot wait given, so tests can shrink them.
+func newResolveHandlerCapped(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.AuditSink, log *slog.Logger,
+	timeout time.Duration, inFlight int, slotWait time.Duration) http.Handler {
+	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout,
+		slots: make(chan struct{}, inFlight), slotWait: slotWait}
 	mux := http.NewServeMux()
 	const path = "/api/v1/resolve"
 	mux.Handle("POST "+path, instrument(log, "httpapi.resolve.", "POST "+path, "resolve", h.resolve))
@@ -96,11 +109,23 @@ const statusWriteTimeout = 5 * time.Second
 // 503 kubernetes_unavailable.
 const resolveTimeout = 20 * time.Second
 
+// maxResolvesInFlight bounds how many resolves read a record, decrypt and encode
+// it at once: one of a full 512 KiB record allocates about 6 MiB (measured with
+// Go 1.26). Writing the body, about 0.5 MiB, is not counted: a client that reads
+// slowly would keep the slot from others. The server's connection cap bounds
+// those bodies.
+const maxResolvesInFlight = 8
+
+// resolveSlotWait is how long a resolve waits for a slot before it is
+// answered 503 resolve_busy, which the init client retries within its 30 s
+// budget.
+const resolveSlotWait = 5 * time.Second
+
 // resolve answers in the order fixed by the contract: guard, token, guard again
-// with the pod's age, then the owner's record. The first guard check only saves
-// work. The second decides: the policies may stop being enforced, and the pod's
-// annotations be forged, while the pod is looked up. Every denial emits one
-// resolve_denied line.
+// with the pod's age, a free resolve slot, then the owner's record. The first
+// guard check only saves work. The second decides: the policies may stop being
+// enforced, and the pod's annotations be forged, while the pod is looked up. Every
+// denial emits one resolve_denied line.
 // Delivery status is recorded only when the guard allowed the call, the pod
 // passed verification (or was verified but is not registered), and the pod
 // passed the pod age check, so a pod whose annotations cannot be trusted never
@@ -112,7 +137,7 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), h.timeout)
 	defer cancel()
 	if _, ok := h.g.Allows(); !ok {
-		h.denyGuard(w, r, model.PodIdentity{})
+		h.deny(w, r, model.PodIdentity{}, http.StatusServiceUnavailable, reasonGuardNotVerified)
 		return
 	}
 
@@ -140,7 +165,7 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 
 	mode, allowed, after := h.g.Trusts(claim.Created)
 	if !allowed {
-		h.denyGuard(w, r, claim.Pod)
+		h.deny(w, r, claim.Pod, http.StatusServiceUnavailable, reasonGuardNotVerified)
 		return
 	}
 	if !after {
@@ -153,8 +178,23 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.acquire(ctx) {
+		h.deny(w, r, claim.Pod, http.StatusServiceUnavailable, reasonResolveBusy)
+		return
+	}
+	// The slot is given back once the body is encoded, and on every other way
+	// out, a panic included.
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			<-h.slots
+		}
+	}
+	defer release()
 	secrets, err := h.s.Resolve(ctx, claim, mode)
 	if err != nil {
+		release()
 		trace.SpanFromContext(ctx).RecordError(err)
 		switch {
 		case errors.Is(err, crypto.ErrKEKUnavailable):
@@ -172,38 +212,62 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 	for _, s := range secrets {
 		out = append(out, resolvedJSON{Env: s.Env, ValueB64: base64.StdEncoding.EncodeToString(s.Value)})
 	}
-	writeSized(w, http.StatusOK, "", struct {
+	status, code, body := encode(http.StatusOK, "", struct {
 		Secrets []resolvedJSON `json:"secrets"`
 	}{out})
+	release()
+	writeBody(w, status, code, body)
 	h.record(w, r, claim, len(out), "")
 }
 
-// denyGuard is deny for a guard that is not verified, with the guard's reason:
-// fixed text, never a value.
-func (h *resolveHandler) denyGuard(w http.ResponseWriter, r *http.Request, pod model.PodIdentity) {
-	h.a.ResolveDenied(r.Context(), pod, reasonGuardNotVerified)
-	writeSized(w, http.StatusServiceUnavailable, reasonGuardNotVerified, struct {
-		Error  string `json:"error"`
-		Reason string `json:"reason"`
-	}{reasonGuardNotVerified, h.g.State().Reason})
+// acquire takes a resolve slot, waiting at most slotWait (or until ctx ends).
+// It reports whether a slot was taken; resolve gives each taken slot back.
+func (h *resolveHandler) acquire(ctx context.Context) bool {
+	select {
+	case h.slots <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(h.slotWait)
+	defer t.Stop()
+	select {
+	case h.slots <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }
 
-// deny emits the resolve_denied line and writes the code-only error body.
+// deny emits the resolve_denied line and writes the code-only error body. The
+// guard's reason is not sent: it can name creators, and the caller may be anyone.
 func (h *resolveHandler) deny(w http.ResponseWriter, r *http.Request, pod model.PodIdentity, status int, reason string) {
 	h.a.ResolveDenied(r.Context(), pod, reason)
 	writeSized(w, status, reason, model.APIError{Error: reason})
 }
 
-// writeSized writes v as a JSON body with Content-Length set, so the response
-// ends with its last byte: once flushed, an HTTP/1.1 client reads to EOF
-// without waiting for the handler to return. code is the error code for the
-// request log ("" on success).
+// writeSized encodes v and writes it with writeBody.
 func writeSized(w http.ResponseWriter, status int, code string, v any) {
+	status, code, b := encode(status, code, v)
+	writeBody(w, status, code, b)
+}
+
+// encode returns v as JSON with its status and error code, or a 500 if v cannot
+// be encoded.
+func encode(status int, code string, v any) (int, string, []byte) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		status, code, b = http.StatusInternalServerError, "internal", []byte(`{"error":"internal"}`)
 	}
-	b = append(b, '\n')
+	return status, code, append(b, '\n')
+}
+
+// writeBody writes the JSON body b with Content-Length set, so the response ends
+// with its last byte: once flushed, an HTTP/1.1 client reads to EOF without
+// waiting for the handler to return. code is the error code for the request log
+// ("" on success).
+func writeBody(w http.ResponseWriter, status int, code string, b []byte) {
 	if rec, ok := w.(*statusRecorder); ok && code != "" {
 		rec.code = code
 	}

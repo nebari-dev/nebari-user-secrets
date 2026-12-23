@@ -127,6 +127,7 @@ func (s *SecretService) validate(in UpsertInput) error {
 	}
 	apps := s.apps.Apps()
 	seen := map[model.Binding]bool{}
+	bound := map[model.AppID]bool{}
 	for _, b := range in.Bindings {
 		if !model.ValidSuffix(b.Env) {
 			return ErrInvalidSuffix
@@ -138,6 +139,12 @@ func (s *SecretService) validate(in UpsertInput) error {
 			return ErrEnvConflict
 		}
 		seen[b] = true
+		bound[b.App] = true
+	}
+	// A secret is bound to an app at most once, so one resolve delivers each
+	// value at most once and its size is bounded by the record's plaintext.
+	if len(bound) < len(in.Bindings) {
+		return ErrAppAlreadyBound
 	}
 	return nil
 }

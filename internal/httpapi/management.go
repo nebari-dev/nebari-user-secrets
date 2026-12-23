@@ -118,9 +118,10 @@ func (h *handler) instrument(pattern, name string, next http.HandlerFunc) http.H
 func instrument(log *slog.Logger, spanPrefix, pattern, name string, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		method := knownMethod(r.Method)
 		ctx, span := otel.Tracer("nebari-user-secrets").Start(r.Context(), spanPrefix+name)
 		defer span.End()
-		span.SetAttributes(attribute.String("http.route", pattern), attribute.String("http.method", r.Method))
+		span.SetAttributes(attribute.String("http.route", pattern), attribute.String("http.method", method))
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		func() {
 			defer func() {
@@ -131,7 +132,7 @@ func instrument(log *slog.Logger, spanPrefix, pattern, name string, next http.Ha
 					// The panic value may hold a secret: log only its type.
 					span.RecordError(errors.New("handler panic"))
 					log.LogAttrs(ctx, slog.LevelError, "panic",
-						slog.String("method", r.Method),
+						slog.String("method", method),
 						slog.String("route", pattern),
 						slog.String("panic_type", fmt.Sprintf("%T", p)),
 					)
@@ -144,7 +145,7 @@ func instrument(log *slog.Logger, spanPrefix, pattern, name string, next http.Ha
 		}()
 		span.SetAttributes(attribute.Int("http.status_code", rec.status))
 		attrs := []slog.Attr{
-			slog.String("method", r.Method),
+			slog.String("method", method),
 			slog.String("route", pattern),
 			slog.Int("status", rec.status),
 			slog.Duration("duration", time.Since(start)),
@@ -154,6 +155,17 @@ func instrument(log *slog.Logger, spanPrefix, pattern, name string, next http.Ha
 		}
 		log.LogAttrs(ctx, slog.LevelInfo, "request", attrs...)
 	})
+}
+
+// knownMethod is m, or "other" if it is not a standard method: a client may send
+// anything of any length.
+func knownMethod(m string) string {
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return m
+	}
+	return "other"
 }
 
 // bearer extracts the token from "Bearer <token>": scheme matched without

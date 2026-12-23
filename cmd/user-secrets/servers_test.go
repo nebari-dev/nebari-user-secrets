@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,29 +29,57 @@ import (
 	"github.com/nebari-dev/nebari-user-secrets/internal/registry"
 )
 
+// lockedBuffer may be read while a server still logs to it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 type anyUser struct{}
 
 func (anyUser) Verify(context.Context, string) (model.Principal, error) {
 	return model.Principal{Kind: "user", Sub: "alice"}, nil
 }
 
-// TestAPIServers runs both servers as serve does: nothing answers before the
-// master key is loaded, each API uses its own client, and resolve limits the
-// connections of one source.
-func TestAPIServers(t *testing.T) {
-	ctx := context.Background()
+const resolvePath, listPath = "/api/v1/resolve", "/api/v1/secrets"
+
+// apiEnv is both servers running as serve runs them, over fake clients, with one
+// pod that may resolve.
+type apiEnv struct {
+	apis                 *apiServers
+	delivery, management *fake.Clientset
+	audited, logged      lockedBuffer
+	mgmtLn, resolveLn    net.Listener
+	errc                 chan error
+}
+
+func newAPIEnv(t *testing.T) *apiEnv {
+	t.Helper()
+	e := &apiEnv{management: fake.NewClientset(), errc: make(chan error, 2)}
 	reg, err := registry.Load(strings.NewReader(
 		`{"apps":[{"id":"jupyter","workloads":[{"namespace":"work","serviceAccount":"nb"}]}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	delivery := fake.NewClientset(&corev1.Pod{
+	e.delivery = fake.NewClientset(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "work", Name: "p", UID: "u",
 			Labels:      map[string]string{podidentity.LabelKey: "true"},
 			Annotations: map[string]string{podidentity.AnnotationSub: "alice", podidentity.AnnotationApp: "jupyter"}},
 		Spec: corev1.PodSpec{ServiceAccountName: "nb"},
 	})
-	delivery.PrependReactor("create", "tokenreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
+	e.delivery.PrependReactor("create", "tokenreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, &authenticationv1.TokenReview{Status: authenticationv1.TokenReviewStatus{
 			Authenticated: true, Audiences: []string{podidentity.Audience},
 			User: authenticationv1.UserInfo{Username: "system:serviceaccount:work:nb",
@@ -57,17 +87,15 @@ func TestAPIServers(t *testing.T) {
 					"authentication.kubernetes.io/pod-name": {"p"}, "authentication.kubernetes.io/pod-uid": {"u"}}},
 		}}, nil
 	})
-	management := fake.NewClientset()
-	var audited bytes.Buffer
-	aud := audit.NewSlogAuditSink(slog.New(slog.NewJSONHandler(&audited, nil)))
-	b := newBackends(delivery, management, &config.Config{Namespace: "ns"}, reg, aud)
+	aud := audit.NewSlogAuditSink(slog.New(slog.NewJSONHandler(&e.audited, nil)))
+	b := newBackends(e.delivery, e.management, &config.Config{Namespace: "ns"}, reg, aud)
 	g := guard.NewGuard(nil, nil, guard.Expectation{}, nil, nil, aud, guard.ModeOverridden, 0, time.Now)
 	certPath, keyPath := writePair(t, t.TempDir(), "user-secrets", time.Now())
 	certs, err := newCertReloader(certPath, keyPath, discard())
 	if err != nil {
 		t.Fatal(err)
 	}
-	apis := newAPIServers(anyUser{}, b, reg, g, aud, certs.GetCertificate, discard())
+	e.apis = newAPIServers(anyUser{}, b, reg, g, aud, certs.GetCertificate, slog.New(slog.NewJSONHandler(&e.logged, nil)))
 	listen := func() net.Listener {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -75,86 +103,144 @@ func TestAPIServers(t *testing.T) {
 		}
 		return ln
 	}
-	mgmtLn, resolveLn := listen(), listen()
-	errc := make(chan error, 2)
-	apis.serve(mgmtLn, resolveLn, errc)
+	e.mgmtLn, e.resolveLn = listen(), listen()
+	e.apis.serve(e.mgmtLn, e.resolveLn, e.errc)
+	t.Cleanup(func() { _, _ = e.apis.management.Close(), e.apis.resolve.Close() })
+	return e
+}
 
-	call := func(method string, ln net.Listener, path string) (int, string) {
-		t.Helper()
-		c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
-			// Test-only self-signed certificate without SANs.
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}} //nolint:gosec // test server
-		r, err := http.NewRequestWithContext(ctx, method, "https://"+ln.Addr().String()+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Header.Set("Authorization", "Bearer token")
-		resp, err := c.Do(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		body, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(body)
-	}
-	const resolvePath, listPath = "/api/v1/resolve", "/api/v1/secrets"
+// testTLS accepts the test-only self-signed certificate, which has no SANs.
+func testTLS() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec // test server
+}
 
-	for _, tt := range []struct {
-		method, path string
-		ln           net.Listener
-	}{{http.MethodPost, resolvePath, resolveLn}, {http.MethodGet, listPath, mgmtLn}} {
-		if code, body := call(tt.method, tt.ln, tt.path); code != 503 || !strings.Contains(body, "kek_unavailable") {
-			t.Fatalf("%s before the master key is loaded: %d %s", tt.path, code, body)
-		}
-	}
-	if n := strings.Count(audited.String(), "kek_unavailable"); n != 1 {
-		t.Fatalf("%d audit lines for the one refused resolve:\n%s", n, audited.String())
-	}
-	if n := len(delivery.Actions()) + len(management.Actions()); n != 0 || apis.opened.Load() {
-		t.Fatalf("%d Kubernetes calls, opened %v before the master key is loaded", n, apis.opened.Load())
-	}
-
-	apis.open()
-	if !apis.opened.Load() {
-		t.Fatal("not reported ready")
-	}
-	if code, body := call(http.MethodPost, resolveLn, resolvePath); code != 200 {
-		t.Fatalf("resolve: %d %s", code, body)
-	}
-	if n := len(management.Actions()); n != 0 {
-		t.Fatalf("resolve made %d calls with the management client", n)
-	}
-	delivery.ClearActions()
-	if code, body := call(http.MethodGet, mgmtLn, listPath); code != 200 {
-		t.Fatalf("list: %d %s", code, body)
-	}
-	if len(management.Actions()) == 0 {
-		t.Fatal("the management API made no call with its own client")
-	}
-
-	for range maxResolveConnsPerSource {
-		c, err := net.Dial("tcp", resolveLn.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = c.Close() }()
-	}
-	extra, err := net.Dial("tcp", resolveLn.Addr().String())
+func (e *apiEnv) call(t *testing.T, method string, ln net.Listener, path string) (int, string) {
+	t.Helper()
+	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
+		TLSClientConfig: testTLS()}}
+	r, err := http.NewRequestWithContext(context.Background(), method, "https://"+ln.Addr().String()+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = extra.Close() }()
+	r.Header.Set("Authorization", "Bearer token")
+	resp, err := c.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+// dial opens a connection to the resolve port from a loopback address.
+func (e *apiEnv) dial(t *testing.T, source string) net.Conn {
+	t.Helper()
+	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}}
+	c, err := d.Dial("tcp", e.resolveLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// TestAPIServers: nothing answers before the master key is loaded, each API uses
+// its own client, and both servers shut down.
+func TestAPIServers(t *testing.T) {
+	e := newAPIEnv(t)
+	for _, tt := range []struct {
+		method, path string
+		ln           net.Listener
+	}{{http.MethodPost, resolvePath, e.resolveLn}, {http.MethodGet, listPath, e.mgmtLn}} {
+		if code, body := e.call(t, tt.method, tt.ln, tt.path); code != 503 || !strings.Contains(body, "kek_unavailable") {
+			t.Fatalf("%s before the master key is loaded: %d %s", tt.path, code, body)
+		}
+	}
+	if n := strings.Count(e.audited.String(), "kek_unavailable"); n != 1 {
+		t.Fatalf("%d audit lines for the one refused resolve:\n%s", n, e.audited.String())
+	}
+	if n := len(e.delivery.Actions()) + len(e.management.Actions()); n != 0 || e.apis.opened.Load() {
+		t.Fatalf("%d Kubernetes calls, opened %v before the master key is loaded", n, e.apis.opened.Load())
+	}
+
+	e.apis.open()
+	if !e.apis.opened.Load() {
+		t.Fatal("not reported ready")
+	}
+	if code, body := e.call(t, http.MethodPost, e.resolveLn, resolvePath); code != 200 {
+		t.Fatalf("resolve: %d %s", code, body)
+	}
+	if n := len(e.management.Actions()); n != 0 {
+		t.Fatalf("resolve made %d calls with the management client", n)
+	}
+	e.delivery.ClearActions()
+	if code, body := e.call(t, http.MethodGet, e.mgmtLn, listPath); code != 200 {
+		t.Fatalf("list: %d %s", code, body)
+	}
+	if len(e.management.Actions()) == 0 {
+		t.Fatal("the management API made no call with its own client")
+	}
+
+	sc, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	shutdownAll(sc, e.apis.resolve, e.apis.management)
+	for range 2 {
+		if err := <-e.errc; err != http.ErrServerClosed {
+			t.Fatalf("server ended with %v", err)
+		}
+	}
+}
+
+// TestResolveServerLimits: what one client can make the resolve server log, and
+// how many connections it holds.
+func TestResolveServerLimits(t *testing.T) {
+	e := newAPIEnv(t)
+	e.apis.open()
+	e.call(t, strings.Repeat("X", 9000), e.resolveLn, resolvePath)
+	if e.logged.String() == "" || strings.Contains(e.logged.String(), "XX") {
+		t.Fatalf("the log holds a client's own method, or nothing: %.300s", e.logged.String())
+	}
+	waited := false
+	pace, ok := e.apis.resolve.Handler.(*pacer)
+	if !ok {
+		t.Fatalf("resolve is not paced: %T", e.apis.resolve.Handler)
+	}
+	frozen := time.Now()
+	pace.now = func() time.Time { return frozen }
+	pace.sleep = func(time.Duration) { waited = true }
+	for range paceBurst {
+		e.call(t, http.MethodPost, e.resolveLn, resolvePath)
+	}
+	if !waited {
+		t.Fatal("a source over its burst did not wait")
+	}
+
+	// net/http's own messages go to the service's log.
+	bad := e.dial(t, "127.0.0.9")
+	_, _ = bad.Write([]byte("not a TLS handshake"))
+	_, _ = io.Copy(io.Discard, bad)
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(e.logged.String(), "http server"); {
+		if time.Now().After(deadline) {
+			t.Fatal("a failed TLS handshake is not in the service's log")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	for range maxResolveConnsPerSource {
+		e.dial(t, "127.0.0.1")
+	}
+	extra := e.dial(t, "127.0.0.1")
 	_ = extra.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := extra.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("connection %d from one source was kept: %v", maxResolveConnsPerSource+1, err)
 	}
 
-	sc, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	shutdownAll(sc, apis.resolve, apis.management)
-	for range 2 {
-		if err := <-errc; err != http.ErrServerClosed {
-			t.Fatalf("server ended with %v", err)
-		}
+	for i := range maxResolveConns {
+		e.dial(t, fmt.Sprintf("127.0.1.%d", 1+i/maxResolveConnsPerSource))
+	}
+	waiting := tls.Client(e.dial(t, "127.0.2.1"), testTLS())
+	_ = waiting.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if err := waiting.Handshake(); err == nil {
+		t.Fatalf("more than %d connections accepted", maxResolveConns)
 	}
 }

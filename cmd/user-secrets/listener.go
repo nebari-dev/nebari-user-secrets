@@ -13,6 +13,11 @@ import (
 // rate limit, which every pod shares. A pod needs one connection.
 const maxResolveConnsPerSource = 8
 
+// maxResolveConns caps the connections on the resolve port. Each may hold an
+// encoded body of about 0.5 MiB until its client has read it. Further ones wait in
+// the kernel's listen backlog until one closes.
+const maxResolveConns = 128
+
 // perSourceListener closes a new connection at once when its source address
 // already holds limit of them, and logs that at most once a minute.
 type perSourceListener struct {
@@ -36,7 +41,7 @@ func (l *perSourceListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		src := sourceOf(c.RemoteAddr())
+		src := hostOf(c.RemoteAddr().String())
 		if l.take(src) {
 			return &countedConn{Conn: c, release: sync.OnceFunc(func() { l.give(src) })}, nil
 		}
@@ -66,11 +71,11 @@ func (l *perSourceListener) give(src string) {
 	}
 }
 
-// sourceOf is the address without its port.
-func sourceOf(a net.Addr) string {
-	host, _, err := net.SplitHostPort(a.String())
+// hostOf is addr without its port.
+func hostOf(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return a.String()
+		return addr
 	}
 	return host
 }

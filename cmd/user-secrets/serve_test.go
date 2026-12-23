@@ -360,7 +360,7 @@ func TestHealthHandler(t *testing.T) {
 
 func TestHTTPServerSpeaksOnlyHTTP1(t *testing.T) {
 	cert, key := writePair(t, t.TempDir(), "h1", time.Now())
-	s := newHTTPServer("", http.NotFoundHandler())
+	s := newHTTPServer("", http.NotFoundHandler(), discard())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -381,7 +381,7 @@ func TestHTTPServerSpeaksOnlyHTTP1(t *testing.T) {
 }
 
 func TestNewHTTPServerBounds(t *testing.T) {
-	s := newHTTPServer(":0", http.NotFoundHandler())
+	s := newHTTPServer(":0", http.NotFoundHandler(), discard())
 	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.WriteTimeout <= 0 || s.IdleTimeout <= 0 {
 		t.Fatalf("timeouts not all set: %+v", s)
 	}
@@ -400,8 +400,8 @@ func TestTLSServerProtocols(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mgmt := func() *http.Server { return newTLSServer(managementAddr, ok, certs.GetCertificate) }
-	resolve := func() *http.Server { return newTLSServer(resolveAddr, ok, certs.GetCertificate) }
+	mgmt := func() *http.Server { return newTLSServer(managementAddr, ok, certs.GetCertificate, discard()) }
+	resolve := func() *http.Server { return newTLSServer(resolveAddr, ok, certs.GetCertificate, discard()) }
 	tests := []struct {
 		name      string
 		build     func() *http.Server

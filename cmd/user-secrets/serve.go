@@ -81,7 +81,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 // newHTTPServer returns a server with bounded headers and timeouts. The header
 // cap (16 KiB) bounds a bearer token before anything parses it. HTTP/2 is off:
 // one connection could hold 250 request bodies in memory at once.
-func newHTTPServer(addr string, h http.Handler) *http.Server {
+func newHTTPServer(addr string, h http.Handler, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
@@ -90,6 +90,7 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          newServerErrorLog(logger),
 		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 	}
 }
@@ -107,8 +108,8 @@ func jwksClient() *http.Client {
 type certGetter func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 // newTLSServer returns newHTTPServer's server serving TLS 1.2+ with getCert.
-func newTLSServer(addr string, h http.Handler, getCert certGetter) *http.Server {
-	s := newHTTPServer(addr, h)
+func newTLSServer(addr string, h http.Handler, getCert certGetter, logger *slog.Logger) *http.Server {
+	s := newHTTPServer(addr, h, logger)
 	s.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: getCert}
 	return s
 }
@@ -169,7 +170,7 @@ func serve(ctx context.Context, cfgPath string, logger *slog.Logger) error {
 
 	// Health first, so a slow API server during bootstrap still leaves the
 	// pod with /healthz; /readyz stays 503 until the master key is loaded.
-	healthSrv := newHTTPServer(healthAddr, healthHandler(&apis.opened))
+	healthSrv := newHTTPServer(healthAddr, healthHandler(&apis.opened), logger)
 	errc := make(chan error, 3)
 	go func() { errc <- healthSrv.ListenAndServe() }()
 	// The guard runs in the background from here on: its informers and probes

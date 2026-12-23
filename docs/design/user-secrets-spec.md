@@ -345,7 +345,7 @@ Enforcement: the service validates the suffix and applies the prefix at write an
 ## Audit
 
 - `secret_read`, one line per secret returned: `{"event":"secret_read","owner_sub":..,"reader_sub":..,"secret":<name>,"app":..,"pod":"<ns>/<name>","pod_uid":..,"sa":..,"guard":"enforced"|"overridden","ts":..}`.
-- `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`, `pod_missing`, `kubernetes_unavailable`, `kek_unavailable`, `decrypt_failed`).
+- `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`, `pod_missing`, `kubernetes_unavailable`, `kek_unavailable`, `decrypt_failed`, `resolve_busy`).
 - `secret_write` for management API writes, with owner, actor, secret and action (`create`, `update`, `rotate` or `delete`; with `_unconfirmed` appended when the Kubernetes API did not say whether the write was stored).
 - `guard_state` on every state change (`verified`, `confirmed_bad` with reason, `unknown`, `overridden`).
 - `key_event` for master-key and data-key operations: `kek_created`, `kek_rotated` (new id, records rewrapped), `kek_retired`, `dek_rotated` (owner), `kek_unavailable`, and `decrypt_failed` (owner, secret, no detail that could help an attacker), with the actor for admin commands.
@@ -451,12 +451,12 @@ Already established by the policy test matrix: TokenReview of a pod-bound token 
 **Management API.** Over TLS on `:8444`, every route with `Authorization: Bearer <Keycloak access token>` meeting "Identity rules", acting only on the token's `sub`. The landing page reaches it as `/api/user-secrets/...`, which its nginx maps to `/api/v1/...`.
 
 - `GET /api/v1/secrets` → `200` `OwnerView`: the secrets with their bindings (suffix, full name and file path), delivery status per app, and usage. `usage.bytes` is the size of the encoded `record.json`, the quantity the 512 KiB limit applies to.
-- `PUT /api/v1/secrets/{name}` with `{"description", "value_b64", "bindings": [{"app", "env"}]}` → `201` created or `200` updated, body a `SecretSummary`. `description` and `bindings` replace the stored ones wholesale. `value_b64` is required on create; on update, present rotates the value and absent keeps it.
+- `PUT /api/v1/secrets/{name}` with `{"description", "value_b64", "bindings": [{"app", "env"}]}` → `201` created or `200` updated, body a `SecretSummary`. `description` and `bindings` replace the stored ones wholesale. A secret has at most one binding per app, so one resolve delivers each value at most once. `value_b64` is required on create; on update, present rotates the value and absent keeps it.
 - `DELETE /api/v1/secrets/{name}` → `204`.
 - `GET /api/v1/apps` → `200 {"apps": [<app id>, ...]}`, the registered apps a binding may name.
 - `GET /api/v1/status` → `200 {"guard": {"state", "mode", "reason"}}`, so the landing page can show the admin notice. It is returned to any authenticated user, since it only says whether delivery is working; the landing page decides who sees the notice.
 
-Errors carry an `APIError` body, `{"error": "<code>", "detail": "..."}`: `401 invalid_token` (bad token, wrong `azp`, or not an access token); `400 invalid_name`, `invalid_suffix`, `unknown_app`, `grants_not_supported`, `limit_exceeded`, `value_required` (create without `value_b64`), `invalid_value` (`value_b64` not standard base64, or empty), `invalid_request` (malformed JSON, unknown fields or trailing data); `404 not_found`; `405 method_not_allowed` (with `Allow`); `409 env_conflict` (that suffix is already bound for that app); `413 request_too_large` (body over 64 KiB); `500 internal`; `503 kubernetes_unavailable`, `kek_unavailable`. `value_b64` absent or `null` keeps the stored value; `""` is rejected so an untouched form field cannot wipe a secret. No response contains a value.
+Errors carry an `APIError` body, `{"error": "<code>", "detail": "..."}`: `401 invalid_token` (bad token, wrong `azp`, or not an access token); `400 invalid_name`, `invalid_suffix`, `unknown_app`, `grants_not_supported`, `limit_exceeded`, `value_required` (create without `value_b64`), `invalid_value` (`value_b64` not standard base64, or empty), `invalid_request` (malformed JSON, unknown fields or trailing data); `404 not_found`; `405 method_not_allowed` (with `Allow`); `409 env_conflict` (that suffix is already bound for that app), `app_already_bound` (the request binds one app to the secret twice; one binding per app per secret); `413 request_too_large` (body over 64 KiB); `500 internal`; `503 kubernetes_unavailable`, `kek_unavailable`. `value_b64` absent or `null` keeps the stored value; `""` is rejected so an untouched form field cannot wipe a secret. No response contains a value.
 
 **Hub identity endpoint.** `GET /hub/api/user-secrets/identity` with `Authorization: token <JupyterHub token>`. Promises: `200 {"sub": "<sub>"}` for the token's owner. Errors: `403` missing scope or the hub rejected the token (expired Keycloak session), `404` no `sub` in `auth_state`. Never another user's `sub`, never a token.
 
@@ -575,7 +575,7 @@ type Creator struct {
 }
 ```
 
-Invariants: `name` unique within a record; within one app, `env` unique across a user's bindings; writes with non-empty `grants` rejected in the MVP.
+Invariants: `name` unique within a record; within one app, `env` unique across a user's bindings; at most one binding per app within one secret; writes with non-empty `grants` rejected in the MVP.
 
 ### Method signatures
 
