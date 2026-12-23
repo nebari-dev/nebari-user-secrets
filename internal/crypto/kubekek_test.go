@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -426,6 +427,128 @@ func TestRetiredKeyStopsOpening(t *testing.T) {
 	}
 }
 
+// A read that is served before a key is retired, and answers after, must not
+// keep the key in use.
+func TestSlowReadDoesNotKeepRetiredKey(t *testing.T) {
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	none := func(context.Context) (map[string]int, error) { return nil, nil }
+	tests := []struct {
+		name string
+		// during runs while the slow read of replica is held.
+		during func(t *testing.T, replica, other *KubernetesKEK)
+		// onUpdate starts the slow read just before the replica's own write.
+		onUpdate bool
+		after    time.Duration // since the slow read started
+		wantErr  error
+	}{
+		{name: "a later read saw the retirement", during: func(t *testing.T, replica, other *KubernetesKEK) {
+			if err := other.Retire(ctx, "ka", none); err != nil {
+				t.Fatal(err)
+			}
+			if err := replica.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: ErrKEKUnavailable},
+		{name: "this process retired it", onUpdate: true, wantErr: ErrKEKUnavailable},
+		{name: "no later read, within a minute of its start", during: func(t *testing.T, _, other *KubernetesKEK) {
+			if err := other.Retire(ctx, "ka", none); err != nil {
+				t.Fatal(err)
+			}
+		}, after: cacheMaxAge - time.Second},
+		{name: "no later read, a minute after its start", during: func(t *testing.T, _, other *KubernetesKEK) {
+			if err := other.Retire(ctx, "ka", none); err != nil {
+				t.Fatal(err)
+			}
+		}, after: cacheMaxAge, wantErr: ErrKEKUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset(kekSecret(settledID, map[string][]byte{"ka": key32(1), settledID: key32(2)}))
+			h := &holdClient{Interface: cs, served: make(chan struct{}), release: make(chan struct{})}
+			var offset atomic.Int64
+			clock := func() time.Time { return start.Add(time.Duration(offset.Load())) }
+			replica := NewKubernetesKEK(h, "ns", fakeLister{}, &fakeAudit{})
+			other := NewKubernetesKEK(cs, "ns", fakeLister{}, &fakeAudit{})
+			for _, k := range []*KubernetesKEK{replica, other} {
+				k.Now = clock
+				if err := k.Bootstrap(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 1)
+			slowRead := func() {
+				h.hold.Store(true)
+				go func() { done <- replica.Load(ctx) }()
+				<-h.served
+			}
+			if tc.onUpdate {
+				h.onUpdate = slowRead
+				if err := replica.Retire(ctx, "ka", none); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				slowRead()
+				tc.during(t, replica, other)
+			}
+			offset.Store(int64(min(tc.after, 50*time.Second)))
+			close(h.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			offset.Store(int64(tc.after))
+			ct, err := WrapWithKey(key32(1), key32(9), "s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replica.Unwrap(ctx, model.WrappedKey{KEKID: "ka", Ciphertext: ct}, "s"); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Unwrap with the retired key: err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// holdClient holds one Secret read, once hold is set, between the API server's
+// answer and the caller. The fake clientset itself runs one call at a time.
+type holdClient struct {
+	kubernetes.Interface
+	hold            atomic.Bool
+	served, release chan struct{}
+	onUpdate        func()
+}
+
+func (h *holdClient) CoreV1() corev1client.CoreV1Interface { return holdCore{h.Interface.CoreV1(), h} }
+
+type holdCore struct {
+	corev1client.CoreV1Interface
+	h *holdClient
+}
+
+func (c holdCore) Secrets(ns string) corev1client.SecretInterface {
+	return holdSecrets{c.CoreV1Interface.Secrets(ns), c.h}
+}
+
+type holdSecrets struct {
+	corev1client.SecretInterface
+	h *holdClient
+}
+
+func (s holdSecrets) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.Secret, error) {
+	sec, err := s.SecretInterface.Get(ctx, name, o)
+	if s.h.hold.CompareAndSwap(true, false) {
+		close(s.h.served)
+		<-s.h.release
+	}
+	return sec, err
+}
+
+func (s holdSecrets) Update(ctx context.Context, sec *corev1.Secret, o metav1.UpdateOptions) (*corev1.Secret, error) {
+	if s.h.onUpdate != nil {
+		s.h.onUpdate()
+	}
+	return s.SecretInterface.Update(ctx, sec, o)
+}
+
 // A caller who drops the connection must not stop the refresh, and a refresh that
 // failed is tried again soon, not a minute later.
 func TestRefreshOutlivesCallerAndRetries(t *testing.T) {
@@ -599,4 +722,61 @@ func TestLoad(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A stalled read must not hand out a primary that was retired meanwhile: the
+// data key wrapped under it, and so the secret, could never be opened.
+func TestKeyReadIsBounded(t *testing.T) {
+	ctx := context.Background()
+	reads := map[string]func(k *KubernetesKEK) error{
+		"Wrap":            func(k *KubernetesKEK) error { _, err := k.Wrap(ctx, key32(9), "s"); return err },
+		"PrimaryID":       func(k *KubernetesKEK) error { _, err := k.PrimaryID(ctx); return err },
+		"Unwrap, new key": func(k *KubernetesKEK) error { _, err := k.Unwrap(ctx, model.WrappedKey{KEKID: "new"}, "s"); return err },
+		"Load":            func(k *KubernetesKEK) error { return k.Load(ctx) },
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			d := &deadlineClient{Interface: fake.NewClientset(kekSecret("ka", map[string][]byte{"ka": key32(1)}))}
+			k := NewKubernetesKEK(d, "ns", fakeLister{}, &fakeAudit{})
+			if err := k.Bootstrap(ctx); err != nil {
+				t.Fatal(err)
+			}
+			d.left = 0
+			_ = read(k)
+			if d.left <= 0 || d.left > refreshTimeout {
+				t.Fatalf("the read may take %s, want a limit of at most %s", d.left, refreshTimeout)
+			}
+		})
+	}
+}
+
+// deadlineClient records how long the last Secret read may take.
+type deadlineClient struct {
+	kubernetes.Interface
+	left time.Duration
+}
+
+func (d *deadlineClient) CoreV1() corev1client.CoreV1Interface {
+	return deadlineCore{d.Interface.CoreV1(), d}
+}
+
+type deadlineCore struct {
+	corev1client.CoreV1Interface
+	d *deadlineClient
+}
+
+func (c deadlineCore) Secrets(ns string) corev1client.SecretInterface {
+	return deadlineSecrets{c.CoreV1Interface.Secrets(ns), c.d}
+}
+
+type deadlineSecrets struct {
+	corev1client.SecretInterface
+	d *deadlineClient
+}
+
+func (s deadlineSecrets) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.Secret, error) {
+	if end, ok := ctx.Deadline(); ok {
+		s.d.left = time.Until(end)
+	}
+	return s.SecretInterface.Get(ctx, name, o)
 }

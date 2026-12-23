@@ -63,7 +63,9 @@ type KubernetesKEK struct {
 	mu      sync.RWMutex
 	keys    map[string][]byte
 	primary string
-	checked time.Time // when the cache was last read, or a refresh last tried
+	checked time.Time // when the cached read, or the last refresh, started
+	reads   uint64    // reads started
+	cached  uint64    // the read the cache is from
 }
 
 var _ KeyEncryptionKey = (*KubernetesKEK)(nil)
@@ -108,25 +110,50 @@ func parseKEKSecret(s *corev1.Secret) (map[string][]byte, string, error) {
 	return keys, primary, nil
 }
 
-// install parses s, replaces the cache and returns the parsed values.
-func (k *KubernetesKEK) install(s *corev1.Secret) (map[string][]byte, string, error) {
+// secretRead says when a read of the Secret started, in order and in time.
+type secretRead struct {
+	n  uint64
+	at time.Time
+}
+
+// startRead numbers a read. Call it before reading the Secret, or after writing
+// it: a read under way during the write may return the old content.
+func (k *KubernetesKEK) startRead() secretRead {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.reads++
+	return secretRead{n: k.reads, at: k.Now()}
+}
+
+// install parses s, as returned by the given read, replaces the cache and
+// returns the parsed values. If the cache is from a later read, it stays and is
+// returned instead: a slow read must not bring back a retired key. The cache is
+// as old as the read's start, since a key may be retired while it runs.
+func (k *KubernetesKEK) install(s *corev1.Secret, read secretRead) (map[string][]byte, string, error) {
 	keys, primary, err := parseKEKSecret(s)
 	if err != nil {
 		return nil, "", err
 	}
 	k.mu.Lock()
-	k.keys, k.primary, k.checked = keys, primary, k.Now()
-	k.mu.Unlock()
-	return keys, primary, nil
+	defer k.mu.Unlock()
+	if read.n > k.cached {
+		k.keys, k.primary, k.checked, k.cached = keys, primary, read.at, read.n
+	}
+	return k.keys, k.primary, nil
 }
 
-// load reads the Secret and replaces the cache. It never writes.
+// load reads the Secret and replaces the cache. It never writes. It takes at
+// most refreshTimeout: a write that wraps under the key it returns must finish
+// within retireWait, or the key could be retired first and the secret lost.
 func (k *KubernetesKEK) load(ctx context.Context) (map[string][]byte, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+	defer cancel()
+	read := k.startRead()
 	s, err := k.c.CoreV1().Secrets(k.namespace).Get(ctx, kekSecretName, metav1.GetOptions{})
 	if err != nil {
 		return nil, "", unavailable("read_failed")
 	}
-	return k.install(s)
+	return k.install(s, read)
 }
 
 func newKEKKey() ([]byte, error) {
@@ -170,10 +197,11 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 	ctx, span := kekSpan(ctx, "Bootstrap")
 	defer span.End()
 	secrets := k.c.CoreV1().Secrets(k.namespace)
+	read := k.startRead()
 	s, err := secrets.Get(ctx, kekSecretName, metav1.GetOptions{})
 	switch {
 	case err == nil:
-		if _, _, err := k.install(s); err != nil {
+		if _, _, err := k.install(s, read); err != nil {
 			return k.failBootstrap(ctx, span, err)
 		}
 		return nil
@@ -207,7 +235,8 @@ func (k *KubernetesKEK) Bootstrap(ctx context.Context) error {
 	switch {
 	case err == nil:
 		k.mu.Lock()
-		k.keys, k.primary, k.checked = map[string][]byte{id: key}, id, k.Now()
+		k.reads++
+		k.keys, k.primary, k.checked, k.cached = map[string][]byte{id: key}, id, k.Now(), k.reads
 		k.mu.Unlock()
 		k.audit.KeyEvent(ctx, "kek_created", "", "", id)
 		return nil
@@ -299,9 +328,7 @@ func (k *KubernetesKEK) refresh(ctx context.Context) {
 	if !stale {
 		return
 	}
-	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
-	defer cancel()
-	if _, _, err := k.load(lctx); err != nil {
+	if _, _, err := k.load(context.WithoutCancel(ctx)); err != nil {
 		trace.SpanFromContext(ctx).RecordError(err)
 		k.mu.Lock()
 		if k.checked.Equal(now) { // no other read has succeeded since
@@ -360,7 +387,7 @@ func (k *KubernetesKEK) update(ctx context.Context, mutate func(s *corev1.Secret
 		if err != nil {
 			return unavailable("update_failed")
 		}
-		_, _, err = k.install(updated)
+		_, _, err = k.install(updated, k.startRead())
 		return err
 	}
 	return unavailable("update_conflict")
