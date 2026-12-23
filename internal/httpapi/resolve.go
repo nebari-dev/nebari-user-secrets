@@ -25,7 +25,6 @@ const (
 	reasonPredatesGuard    = "pod_predates_guard"
 	reasonKEKUnavailable   = "kek_unavailable"
 	reasonDecryptFailed    = "decrypt_failed"
-	reasonResolveBusy      = "resolve_busy"
 )
 
 // PodClaimVerifier turns a projected ServiceAccount token into a pod claim.
@@ -57,11 +56,6 @@ type resolveHandler struct {
 	log *slog.Logger
 	// timeout bounds token verification, the pod read and the record read.
 	timeout time.Duration
-	// slots holds one token per resolve that is reading, decrypting or
-	// encoding a record; slotWait is how long a resolve waits for a free slot
-	// before it is answered 503 resolve_busy.
-	slots    chan struct{}
-	slotWait time.Duration
 }
 
 // NewResolveHandler returns the resolve API: POST /api/v1/resolve with a
@@ -74,15 +68,7 @@ func NewResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.A
 // given, so tests can shorten it.
 func newResolveHandler(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.AuditSink, log *slog.Logger,
 	timeout time.Duration) http.Handler {
-	return newResolveHandlerCapped(v, s, g, a, log, timeout, maxResolvesInFlight, resolveSlotWait)
-}
-
-// newResolveHandlerCapped is newResolveHandler with the in-flight cap and the
-// slot wait given, so tests can shrink them.
-func newResolveHandlerCapped(v PodClaimVerifier, s Resolver, g GuardAllower, a audit.AuditSink, log *slog.Logger,
-	timeout time.Duration, inFlight int, slotWait time.Duration) http.Handler {
-	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout,
-		slots: make(chan struct{}, inFlight), slotWait: slotWait}
+	h := &resolveHandler{v: v, s: s, g: g, a: a, log: log, timeout: timeout}
 	mux := http.NewServeMux()
 	const path = "/api/v1/resolve"
 	mux.Handle("POST "+path, instrument(log, "httpapi.resolve.", "POST "+path, "resolve", h.resolve))
@@ -109,23 +95,15 @@ const statusWriteTimeout = 5 * time.Second
 // 503 kubernetes_unavailable.
 const resolveTimeout = 20 * time.Second
 
-// maxResolvesInFlight bounds how many resolves read a record, decrypt and encode
-// it at once: one of a full 512 KiB record allocates about 6 MiB (measured with
-// Go 1.26). Writing the body, about 0.5 MiB, is not counted: a client that reads
-// slowly would keep the slot from others. The server's connection cap bounds
-// those bodies.
-const maxResolvesInFlight = 8
-
-// resolveSlotWait is how long a resolve waits for a slot before it is
-// answered 503 resolve_busy, which the init client retries within its 30 s
-// budget.
-const resolveSlotWait = 5 * time.Second
+// bodyTimeout is how long a client may take to read its secrets. Until then the
+// service holds them in memory.
+const bodyTimeout = 10 * time.Second
 
 // resolve answers in the order fixed by the contract: guard, token, guard again
-// with the pod's age, a free resolve slot, then the owner's record. The first
-// guard check only saves work. The second decides: the policies may stop being
-// enforced, and the pod's annotations be forged, while the pod is looked up. Every
-// denial emits one resolve_denied line.
+// with the pod's age, then the owner's record. The first guard check only saves
+// work. The second decides: the policies may stop being enforced, and the pod's
+// annotations be forged, while the pod is looked up. Every denial emits one
+// resolve_denied line.
 // Delivery status is recorded only when the guard allowed the call, the pod
 // passed verification (or was verified but is not registered), and the pod
 // passed the pod age check, so a pod whose annotations cannot be trusted never
@@ -178,23 +156,8 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.acquire(ctx) {
-		h.deny(w, r, claim.Pod, http.StatusServiceUnavailable, reasonResolveBusy)
-		return
-	}
-	// The slot is given back once the body is encoded, and on every other way
-	// out, a panic included.
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			<-h.slots
-		}
-	}
-	defer release()
 	secrets, err := h.s.Resolve(ctx, claim, mode)
 	if err != nil {
-		release()
 		trace.SpanFromContext(ctx).RecordError(err)
 		switch {
 		case errors.Is(err, crypto.ErrKEKUnavailable):
@@ -212,32 +175,12 @@ func (h *resolveHandler) resolve(w http.ResponseWriter, r *http.Request) {
 	for _, s := range secrets {
 		out = append(out, resolvedJSON{Env: s.Env, ValueB64: base64.StdEncoding.EncodeToString(s.Value)})
 	}
-	status, code, body := encode(http.StatusOK, "", struct {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(bodyTimeout))
+	writeSized(w, http.StatusOK, "", struct {
 		Secrets []resolvedJSON `json:"secrets"`
 	}{out})
-	release()
-	writeBody(w, status, code, body)
+	charge(ctx, len(out)/secretsPerPace)
 	h.record(w, r, claim, len(out), "")
-}
-
-// acquire takes a resolve slot, waiting at most slotWait (or until ctx ends).
-// It reports whether a slot was taken; resolve gives each taken slot back.
-func (h *resolveHandler) acquire(ctx context.Context) bool {
-	select {
-	case h.slots <- struct{}{}:
-		return true
-	default:
-	}
-	t := time.NewTimer(h.slotWait)
-	defer t.Stop()
-	select {
-	case h.slots <- struct{}{}:
-		return true
-	case <-t.C:
-		return false
-	case <-ctx.Done():
-		return false
-	}
 }
 
 // deny emits the resolve_denied line and writes the code-only error body. The
@@ -247,27 +190,16 @@ func (h *resolveHandler) deny(w http.ResponseWriter, r *http.Request, pod model.
 	writeSized(w, status, reason, model.APIError{Error: reason})
 }
 
-// writeSized encodes v and writes it with writeBody.
+// writeSized writes v as a JSON body with Content-Length set, so the response
+// ends with its last byte: once flushed, an HTTP/1.1 client reads to EOF
+// without waiting for the handler to return. code is the error code for the
+// request log ("" on success).
 func writeSized(w http.ResponseWriter, status int, code string, v any) {
-	status, code, b := encode(status, code, v)
-	writeBody(w, status, code, b)
-}
-
-// encode returns v as JSON with its status and error code, or a 500 if v cannot
-// be encoded.
-func encode(status int, code string, v any) (int, string, []byte) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		status, code, b = http.StatusInternalServerError, "internal", []byte(`{"error":"internal"}`)
 	}
-	return status, code, append(b, '\n')
-}
-
-// writeBody writes the JSON body b with Content-Length set, so the response ends
-// with its last byte: once flushed, an HTTP/1.1 client reads to EOF without
-// waiting for the handler to return. code is the error code for the request log
-// ("" on success).
-func writeBody(w http.ResponseWriter, status int, code string, b []byte) {
+	b = append(b, '\n')
 	if rec, ok := w.(*statusRecorder); ok && code != "" {
 		rec.code = code
 	}

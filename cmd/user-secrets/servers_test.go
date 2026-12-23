@@ -24,6 +24,7 @@ import (
 	"github.com/nebari-dev/nebari-user-secrets/internal/audit"
 	"github.com/nebari-dev/nebari-user-secrets/internal/config"
 	"github.com/nebari-dev/nebari-user-secrets/internal/guard"
+	"github.com/nebari-dev/nebari-user-secrets/internal/httpapi"
 	"github.com/nebari-dev/nebari-user-secrets/internal/model"
 	"github.com/nebari-dev/nebari-user-secrets/internal/podidentity"
 	"github.com/nebari-dev/nebari-user-secrets/internal/registry"
@@ -200,19 +201,20 @@ func TestResolveServerLimits(t *testing.T) {
 	if e.logged.String() == "" || strings.Contains(e.logged.String(), "XX") {
 		t.Fatalf("the log holds a client's own method, or nothing: %.300s", e.logged.String())
 	}
-	waited := false
-	pace, ok := e.apis.resolve.Handler.(*pacer)
-	if !ok {
-		t.Fatalf("resolve is not paced: %T", e.apis.resolve.Handler)
-	}
-	frozen := time.Now()
-	pace.now = func() time.Time { return frozen }
-	pace.sleep = func(time.Duration) { waited = true }
-	for range paceBurst {
+	start := time.Now()
+	for range 25 {
 		e.call(t, http.MethodPost, e.resolveLn, resolvePath)
 	}
-	if !waited {
-		t.Fatal("a source over its burst did not wait")
+	if d := time.Since(start); d < 400*time.Millisecond {
+		t.Fatalf("25 more requests of one source took %v: not paced", d)
+	}
+
+	// The connection ends with its response: an idle one would take up a place.
+	once := tls.Client(e.dial(t, "127.0.0.8"), testTLS())
+	_ = once.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = once.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+	if _, err := io.Copy(io.Discard, once); err != nil {
+		t.Fatalf("the connection stayed open after its response: %v", err)
 	}
 
 	// net/http's own messages go to the service's log.
@@ -226,17 +228,17 @@ func TestResolveServerLimits(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	for range maxResolveConnsPerSource {
+	for range httpapi.MaxPerSource {
 		e.dial(t, "127.0.0.1")
 	}
 	extra := e.dial(t, "127.0.0.1")
 	_ = extra.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := extra.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
-		t.Fatalf("connection %d from one source was kept: %v", maxResolveConnsPerSource+1, err)
+		t.Fatalf("connection %d from one source was kept: %v", httpapi.MaxPerSource+1, err)
 	}
 
 	for i := range maxResolveConns {
-		e.dial(t, fmt.Sprintf("127.0.1.%d", 1+i/maxResolveConnsPerSource))
+		e.dial(t, fmt.Sprintf("127.0.1.%d", 1+i/httpapi.MaxPerSource))
 	}
 	waiting := tls.Client(e.dial(t, "127.0.2.1"), testTLS())
 	_ = waiting.SetDeadline(time.Now().Add(300 * time.Millisecond))

@@ -7,16 +7,11 @@ import (
 	"time"
 )
 
-// maxResolveConnsPerSource caps the connections one source address, normally one
-// pod, may hold on the resolve port. HTTP/1.1 serves one request at a time per
-// connection, so it also caps that pod's calls waiting for the Kubernetes client's
-// rate limit, which every pod shares. A pod needs one connection.
-const maxResolveConnsPerSource = 8
-
-// maxResolveConns caps the connections on the resolve port. Each may hold an
-// encoded body of about 0.5 MiB until its client has read it. Further ones wait in
-// the kernel's listen backlog until one closes.
-const maxResolveConns = 128
+// maxResolveConns caps the connections on the resolve port, so that idle ones
+// cannot use up the memory. Further ones wait in the kernel's listen backlog until
+// one closes. One source address holds at most httpapi.MaxPerSource, so filling
+// the port takes 128 pods, and a connection that sends no request lasts 10 s.
+const maxResolveConns = 1024
 
 // perSourceListener closes a new connection at once when its source address
 // already holds limit of them, and logs that at most once a minute.

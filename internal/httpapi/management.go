@@ -53,12 +53,22 @@ type handler struct {
 	apps AppLister
 	g    GuardStatus
 	log  *slog.Logger
+	// One request per user runs at a time, so that a user cannot fill the
+	// memory with copies of their own record. turnWait is how long another waits.
+	turns    *turns
+	turnWait time.Duration
 }
+
+const (
+	// maxPerUser is how many requests of one user may run or wait.
+	maxPerUser = 16
+	turnWait   = 10 * time.Second
+)
 
 // NewManagementHandler returns the management API. Every route acts only on
 // the principal the token verifies to; cookies are never read.
 func NewManagementHandler(v Verifier, s Secrets, apps AppLister, g GuardStatus, log *slog.Logger) http.Handler {
-	h := &handler{v: v, s: s, apps: apps, g: g, log: log}
+	h := &handler{v: v, s: s, apps: apps, g: g, log: log, turns: newTurns(), turnWait: turnWait}
 	mux := http.NewServeMux()
 	route := func(pattern, name string, fn func(http.ResponseWriter, *http.Request, model.Principal)) {
 		mux.Handle(pattern, h.instrument(pattern, name, h.authenticated(fn)))
@@ -190,6 +200,14 @@ func (h *handler) authenticated(fn func(http.ResponseWriter, *http.Request, mode
 			writeError(w, http.StatusUnauthorized, "invalid_token")
 			return
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), h.turnWait)
+		defer cancel()
+		done := h.turns.take(ctx, p.Sub, maxPerUser)
+		if done == nil {
+			writeError(w, http.StatusServiceUnavailable, "busy")
+			return
+		}
+		defer done()
 		fn(w, r, p)
 	}
 }

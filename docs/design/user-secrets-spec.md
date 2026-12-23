@@ -345,7 +345,7 @@ Enforcement: the service validates the suffix and applies the prefix at write an
 ## Audit
 
 - `secret_read`, one line per secret returned: `{"event":"secret_read","owner_sub":..,"reader_sub":..,"secret":<name>,"app":..,"pod":"<ns>/<name>","pod_uid":..,"sa":..,"guard":"enforced"|"overridden","ts":..}`.
-- `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`, `pod_missing`, `kubernetes_unavailable`, `kek_unavailable`, `decrypt_failed`, `resolve_busy`).
+- `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`, `pod_missing`, `kubernetes_unavailable`, `kek_unavailable`, `decrypt_failed`).
 - `secret_write` for management API writes, with owner, actor, secret and action (`create`, `update`, `rotate` or `delete`; with `_unconfirmed` appended when the Kubernetes API did not say whether the write was stored).
 - `guard_state` on every state change (`verified`, `confirmed_bad` with reason, `unknown`, `overridden`).
 - `key_event` for master-key and data-key operations: `kek_created`, `kek_rotated` (new id, records rewrapped), `kek_retired`, `dek_rotated` (owner), `kek_unavailable`, and `decrypt_failed` (owner, secret, no detail that could help an attacker), with the actor for admin commands.

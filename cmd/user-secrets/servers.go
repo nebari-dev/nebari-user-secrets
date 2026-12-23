@@ -37,9 +37,11 @@ func newAPIServers(v httpapi.Verifier, b backends, reg *registry.Registry, g *gu
 	}}
 	s := &apiServers{
 		management: newTLSServer(managementAddr, manageGate, getCert, logger),
-		resolve:    newTLSServer(resolveAddr, newPacer(resolveGate), getCert, logger),
+		resolve:    newTLSServer(resolveAddr, httpapi.PerSource(resolveGate), getCert, logger),
 		log:        logger,
 	}
+	// A pod asks once, so an idle connection only takes up a place.
+	s.resolve.SetKeepAlivesEnabled(false)
 	s.open = func() {
 		manageGate.set(manage)
 		resolveGate.set(resolve)
@@ -49,10 +51,10 @@ func newAPIServers(v httpapi.Verifier, b backends, reg *registry.Registry, g *gu
 }
 
 // serve serves both on their listeners and sends each one's result to errc. One
-// source address holds at most maxResolveConnsPerSource connections on resolve, and
+// source address holds at most httpapi.MaxPerSource connections on resolve, and
 // all of them at most maxResolveConns.
 func (s *apiServers) serve(management, resolve net.Listener, errc chan<- error) {
-	limited := netutil.LimitListener(newPerSourceListener(resolve, maxResolveConnsPerSource, s.log), maxResolveConns)
+	limited := netutil.LimitListener(newPerSourceListener(resolve, httpapi.MaxPerSource, s.log), maxResolveConns)
 	go func() { errc <- s.management.ServeTLS(management, "", "") }()
 	go func() { errc <- s.resolve.ServeTLS(limited, "", "") }()
 }
