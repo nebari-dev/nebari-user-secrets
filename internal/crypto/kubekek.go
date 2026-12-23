@@ -63,7 +63,7 @@ type KubernetesKEK struct {
 	mu      sync.RWMutex
 	keys    map[string][]byte
 	primary string
-	checked time.Time // when the cache was last read, or a refresh last tried
+	checked time.Time // when the cached read, or the last refresh, started
 	reads   uint64    // reads started
 	cached  uint64    // the read the cache is from
 }
@@ -110,27 +110,34 @@ func parseKEKSecret(s *corev1.Secret) (map[string][]byte, string, error) {
 	return keys, primary, nil
 }
 
+// secretRead says when a read of the Secret started, in order and in time.
+type secretRead struct {
+	n  uint64
+	at time.Time
+}
+
 // startRead numbers a read. Call it before reading the Secret, or after writing
 // it: a read under way during the write may return the old content.
-func (k *KubernetesKEK) startRead() uint64 {
+func (k *KubernetesKEK) startRead() secretRead {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.reads++
-	return k.reads
+	return secretRead{n: k.reads, at: k.Now()}
 }
 
 // install parses s, as returned by the given read, replaces the cache and
 // returns the parsed values. If the cache is from a later read, it stays and is
-// returned instead: a slow read must not bring back a retired key.
-func (k *KubernetesKEK) install(s *corev1.Secret, read uint64) (map[string][]byte, string, error) {
+// returned instead: a slow read must not bring back a retired key. The cache is
+// as old as the read's start, since a key may be retired while it runs.
+func (k *KubernetesKEK) install(s *corev1.Secret, read secretRead) (map[string][]byte, string, error) {
 	keys, primary, err := parseKEKSecret(s)
 	if err != nil {
 		return nil, "", err
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if read > k.cached {
-		k.keys, k.primary, k.checked, k.cached = keys, primary, k.Now(), read
+	if read.n > k.cached {
+		k.keys, k.primary, k.checked, k.cached = keys, primary, read.at, read.n
 	}
 	return k.keys, k.primary, nil
 }

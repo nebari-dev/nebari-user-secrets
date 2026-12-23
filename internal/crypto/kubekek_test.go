@@ -427,58 +427,126 @@ func TestRetiredKeyStopsOpening(t *testing.T) {
 	}
 }
 
-// A read that began before a key was retired and ends after a later read must
-// not bring the key back.
-func TestSlowReadDoesNotRestoreRetiredKey(t *testing.T) {
-	old := kekSecret("k2", map[string][]byte{"k1": key32(1), "k2": key32(2)})
-	cs := fake.NewClientset(old.DeepCopy())
-	k := NewKubernetesKEK(cs, "ns", fakeLister{}, &fakeAudit{})
+// A read that is served before a key is retired, and answers after, must not
+// keep the key in use.
+func TestSlowReadDoesNotKeepRetiredKey(t *testing.T) {
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	ctx := context.Background()
-	if err := k.Bootstrap(ctx); err != nil {
-		t.Fatal(err)
+	none := func(context.Context) (map[string]int, error) { return nil, nil }
+	tests := []struct {
+		name string
+		// during runs while the slow read of replica is held.
+		during func(t *testing.T, replica, other *KubernetesKEK)
+		// onUpdate starts the slow read just before the replica's own write.
+		onUpdate bool
+		after    time.Duration // since the slow read started
+		wantErr  error
+	}{
+		{name: "a later read saw the retirement", during: func(t *testing.T, replica, other *KubernetesKEK) {
+			if err := other.Retire(ctx, "ka", none); err != nil {
+				t.Fatal(err)
+			}
+			if err := replica.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}, wantErr: ErrKEKUnavailable},
+		{name: "this process retired it", onUpdate: true, wantErr: ErrKEKUnavailable},
+		{name: "no later read, within a minute of its start", during: func(t *testing.T, _, other *KubernetesKEK) {
+			if err := other.Retire(ctx, "ka", none); err != nil {
+				t.Fatal(err)
+			}
+		}, after: cacheMaxAge - time.Second},
+		{name: "no later read, a minute after its start", during: func(t *testing.T, _, other *KubernetesKEK) {
+			if err := other.Retire(ctx, "ka", none); err != nil {
+				t.Fatal(err)
+			}
+		}, after: cacheMaxAge, wantErr: ErrKEKUnavailable},
 	}
-	ct, err := WrapWithKey(key32(1), key32(9), "sub-1")
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset(kekSecret(settledID, map[string][]byte{"ka": key32(1), settledID: key32(2)}))
+			h := &holdClient{Interface: cs, served: make(chan struct{}), release: make(chan struct{})}
+			var offset atomic.Int64
+			clock := func() time.Time { return start.Add(time.Duration(offset.Load())) }
+			replica := NewKubernetesKEK(h, "ns", fakeLister{}, &fakeAudit{})
+			other := NewKubernetesKEK(cs, "ns", fakeLister{}, &fakeAudit{})
+			for _, k := range []*KubernetesKEK{replica, other} {
+				k.Now = clock
+				if err := k.Bootstrap(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 1)
+			slowRead := func() {
+				h.hold.Store(true)
+				go func() { done <- replica.Load(ctx) }()
+				<-h.served
+			}
+			if tc.onUpdate {
+				h.onUpdate = slowRead
+				if err := replica.Retire(ctx, "ka", none); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				slowRead()
+				tc.during(t, replica, other)
+			}
+			offset.Store(int64(min(tc.after, 50*time.Second)))
+			close(h.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			offset.Store(int64(tc.after))
+			ct, err := WrapWithKey(key32(1), key32(9), "s")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := replica.Unwrap(ctx, model.WrappedKey{KEKID: "ka", Ciphertext: ct}, "s"); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Unwrap with the retired key: err = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
-	w := model.WrappedKey{KEKID: "k1", Ciphertext: ct}
-	if _, err := k.Unwrap(ctx, w, "sub-1"); err != nil {
-		t.Fatalf("before the retirement: %v", err)
-	}
+}
 
-	var slow atomic.Bool
-	slow.Store(true)
-	started, release := make(chan struct{}), make(chan struct{})
-	cs.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if !slow.CompareAndSwap(true, false) {
-			return false, nil, nil
-		}
-		close(started)
-		<-release
-		return true, old.DeepCopy(), nil
-	})
-	done := make(chan error, 1)
-	go func() { done <- k.Load(ctx) }()
-	<-started
-	// The fake client runs one call at a time: change its store directly.
-	if err := cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("secrets"),
-		kekSecret("k2", map[string][]byte{"k2": key32(2)}), "ns"); err != nil {
-		t.Fatal(err)
+// holdClient holds one Secret read, once hold is set, between the API server's
+// answer and the caller. The fake clientset itself runs one call at a time.
+type holdClient struct {
+	kubernetes.Interface
+	hold            atomic.Bool
+	served, release chan struct{}
+	onUpdate        func()
+}
+
+func (h *holdClient) CoreV1() corev1client.CoreV1Interface { return holdCore{h.Interface.CoreV1(), h} }
+
+type holdCore struct {
+	corev1client.CoreV1Interface
+	h *holdClient
+}
+
+func (c holdCore) Secrets(ns string) corev1client.SecretInterface {
+	return holdSecrets{c.CoreV1Interface.Secrets(ns), c.h}
+}
+
+type holdSecrets struct {
+	corev1client.SecretInterface
+	h *holdClient
+}
+
+func (s holdSecrets) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.Secret, error) {
+	sec, err := s.SecretInterface.Get(ctx, name, o)
+	if s.h.hold.CompareAndSwap(true, false) {
+		close(s.h.served)
+		<-s.h.release
 	}
-	s, err := cs.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), "ns", kekSecretName)
-	if err != nil {
-		t.Fatal(err)
+	return sec, err
+}
+
+func (s holdSecrets) Update(ctx context.Context, sec *corev1.Secret, o metav1.UpdateOptions) (*corev1.Secret, error) {
+	if s.h.onUpdate != nil {
+		s.h.onUpdate()
 	}
-	if _, _, err := k.install(s.(*corev1.Secret), k.startRead()); err != nil {
-		t.Fatal(err)
-	}
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if _, err := k.Unwrap(ctx, w, "sub-1"); !errors.Is(err, ErrKEKUnavailable) {
-		t.Fatalf("Unwrap with the retired key: err = %v, want ErrKEKUnavailable", err)
-	}
+	return s.SecretInterface.Update(ctx, sec, o)
 }
 
 // A caller who drops the connection must not stop the refresh, and a refresh that

@@ -58,7 +58,7 @@ type sessionClaims struct {
 	Groups            []string `json:"groups"`
 }
 
-// ambiguousClaims reports whether a claim this service or go-oidc reads is also,
+// ambiguousClaims reports whether a claim this service or go-oidc acts on is also,
 // or only, present under a name that differs in case, such as "SUB".
 func ambiguousClaims(all map[string]json.RawMessage) bool {
 	for name := range all {
