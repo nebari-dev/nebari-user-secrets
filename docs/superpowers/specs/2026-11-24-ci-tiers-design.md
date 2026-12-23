@@ -119,6 +119,7 @@ Journey IDs are the spec's J1...J22 (`docs/design/user-secrets-spec.md` "Journey
 | J21.2 | F6 | KEK rotation while pods start, every start gets its secrets | 2 | planned: Slice 11 |
 | J22.1 | F8 | Injector and failure modes on kind | 2 | planned: Slice 10 |
 | J22.2 | F8 | Injector on real Nebari alongside NIC's other webhooks | 3 | planned: Slice 10 |
+| P2.1 | F4, F11 | Platform check: the service is ready under its policies and its certificate chains to the cluster CA, on kind | 2 | covered |
 | P3.1 | F4, F11 | Platform check: the chart converges through Argo CD on real NIC, with its certificate issued by `nebari-ca-issuer` and trusted through the bundle | 3 | planned: Slice 8 (covered once the proof run passes) |
 
 `P3.1` is a platform check, not a journey, and the catalog labels it so; a green Tier 3 with only `P3.1` and `J1.3` covered is reported as such, never as "journeys pass". "Covered" means the named test functions exist and run in that tier; the catalog names each one. Tier 2 includes the `integration`-tagged tests (`internal/store`, `internal/admin`), which run against the Tier 2 kind cluster in the `tier2-e2e` job; before Slice 7 no CI job ran them. Checks that once read "1 and 2" are split into a Tier 1 and a Tier 2 check, because a check has one tier. Found by the catalog check itself on its first run (2026-11-25): the first draft of this table claimed Tier 2 coverage for J17.1, J20 and J21 that only unit tests or unrun integration tests gave.

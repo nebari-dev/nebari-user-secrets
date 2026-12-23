@@ -151,8 +151,9 @@ var crossChecked = map[string][]string{
 var (
 	dockerfileArg = regexp.MustCompile(`(?m)^ARG GO_BUILDER_IMAGE=(\S*)\s*$`)
 	dockerfileRun = regexp.MustCompile(`(?m)^FROM (gcr\.io/\S*)\s*$`)
+	summaryCall   = regexp.MustCompile(`(?m)/cmd/summary .*$`)
 	toolVersion   = regexp.MustCompile(`(?m)^\s+version:\s*(.*?)\s*$`)
-	pinnedVersion = regexp.MustCompile(`^\$\{\{ env\.[A-Z_]+ \}\}$`)
+	pinnedVersion = regexp.MustCompile(`^\$\{\{ env\.([A-Z0-9_]+) \}\}$`)
 	sandboxRef    = regexp.MustCompile(`nebari-dev/action-nebari-sandbox(?:/[^@\s]*)?@([^\s"'#]+)`)
 )
 
@@ -226,13 +227,25 @@ func TestPinsMatchSources(t *testing.T) {
 		n := 0
 		for p, b := range workflowFiles(t, root) {
 			for _, m := range toolVersion.FindAllSubmatch(b, -1) {
-				if n++; !pinnedVersion.Match(m[1]) {
-					t.Errorf("%s: version: %s, want ${{ env.<pin> }}", p, m[1])
+				n++
+				if pin := pinnedVersion.FindSubmatch(m[1]); pin == nil || pins[string(pin[1])] == "" {
+					t.Errorf("%s: version: %s, want ${{ env.<key of ci/pins.env> }}", p, m[1])
 				}
 			}
 		}
 		if n == 0 {
 			t.Error("no version: input found in any workflow")
+		}
+	})
+	t.Run("every tier 1 and 2 summary requires its checks to pass", func(t *testing.T) {
+		calls := summaryCall.FindAll(workflowFiles(t, root)[".github/workflows/ci.yml"], -1)
+		if len(calls) != 3 { // tier1, tier2-e2e, tier2-policy
+			t.Errorf("ci.yml runs cmd/summary %d times, want 3", len(calls))
+		}
+		for _, c := range calls {
+			if !bytes.Contains(c, []byte(" --require-pass")) {
+				t.Errorf("ci.yml: %s lacks --require-pass", c)
+			}
 		}
 	})
 	t.Run("no other copy of a pin value", func(t *testing.T) {

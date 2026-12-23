@@ -67,3 +67,54 @@ func TestMergeFilesPolicyResults(t *testing.T) {
 		})
 	}
 }
+
+// run fails with --require-pass when a covered check of the job's own kind did
+// not pass, and only reports it otherwise.
+func TestRunRequirePass(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	write("ci/pins.env", "A=1\n")
+	write("test/journeys/catalog.yaml", `platform_checks:
+  - {id: P1, tier: 2, status: covered, tests: [TestGo, "run.sh:a"]}
+`)
+	goPass := write("pass.json", `{"Action":"pass","Test":"TestGo"}`+"\n")
+	goSkip := write("skip.json", `{"Action":"skip","Test":"TestGo"}`+"\n")
+	policyPass := write("pass.txt", "== a\nPASS  x\n")
+	policyNone := write("none.txt", "== a\n")
+	t.Chdir(dir)
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr bool
+	}{
+		{name: "Go tests passed", args: []string{"--require-pass", "--results", goPass}},
+		{name: "Go test skipped", args: []string{"--require-pass", "--results", goSkip}, wantErr: true},
+		{name: "Go results missing", args: []string{"--require-pass", "--results", "gone.json"}, wantErr: true},
+		{name: "policy section passed", args: []string{"--require-pass", "--policy-results", policyPass}},
+		{name: "policy section without a check", args: []string{"--require-pass", "--policy-results", policyNone},
+			wantErr: true},
+		{name: "not required", args: []string{"--results", goSkip}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := run(append([]string{"--tier", "2"}, tt.args...), &out, &bytes.Buffer{})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("run() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !strings.Contains(out.String(), "| P1 | covered |") {
+				t.Errorf("the summary was not written:\n%s", out.String())
+			}
+		})
+	}
+}

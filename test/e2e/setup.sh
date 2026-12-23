@@ -12,7 +12,8 @@ CLUSTER=us-e2e
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # Versions (KIND_NODE_IMAGE, CALICO_VERSION, GATEWAY_API_VERSION,
 # CERT_MANAGER_VERSION, TRUST_MANAGER_VERSION, KEYCLOAK_IMAGE, CURL_IMAGE,
-# SOCAT_IMAGE) and # manifest checksums (CALICO_SHA256, GATEWAY_API_SHA256) come from ci/pins.env.
+# SOCAT_IMAGE) and manifest checksums (CALICO_SHA256, GATEWAY_API_SHA256) come
+# from ci/pins.env.
 source "$ROOT/ci/load-pins.sh"
 NODE_IMAGE=$KIND_NODE_IMAGE
 # Calico manifest from the release tag:
