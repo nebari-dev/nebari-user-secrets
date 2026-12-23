@@ -164,3 +164,26 @@ func TestOwnerRecordJSONRoundTrip(t *testing.T) {
 		t.Errorf("record fields lost: %+v", out)
 	}
 }
+
+func TestDeliveryStatusOmitsUnsetTimes(t *testing.T) {
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name string
+		in   DeliveryStatus
+		want string
+	}{
+		{"never delivered", DeliveryStatus{App: "a"}, `{"app":"a"}`},
+		{"never failed", DeliveryStatus{App: "a", LastOK: at, LastCount: 2}, `{"app":"a","lastOk":"2026-01-02T03:04:05Z","lastCount":2}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := json.Marshal(tt.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Fatalf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+}

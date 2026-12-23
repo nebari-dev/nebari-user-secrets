@@ -505,9 +505,9 @@ type OwnerRecord struct {
 
 type DeliveryStatus struct {
 	App         AppID     `json:"app"`
-	LastOK      time.Time `json:"lastOk,omitempty"`
+	LastOK      time.Time `json:"lastOk,omitzero"`
 	LastCount   int       `json:"lastCount,omitempty"`
-	LastFailure time.Time `json:"lastFailure,omitempty"`
+	LastFailure time.Time `json:"lastFailure,omitzero"`
 	LastReason  string    `json:"lastReason,omitempty"`
 }
 

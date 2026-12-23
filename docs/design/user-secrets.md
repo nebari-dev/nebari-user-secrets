@@ -269,7 +269,7 @@ sequenceDiagram
 
 ## Storage and encryption
 
-Owner records stay in Kubernetes Secrets in the service namespace, one per user (`us-<sub>`), behind a `SecretStore` interface. Values inside them are encrypted by the service before they are written.
+Owner records stay in Kubernetes Secrets in the service namespace, one per user (written `us-<sub>` in these docs; the real name is `us-` plus a hash of the `sub`, because some Keycloak ids are not valid Secret names), behind a `SecretStore` interface. Values inside them are encrypted by the service before they are written.
 
 ```mermaid
 flowchart LR

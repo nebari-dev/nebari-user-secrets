@@ -41,7 +41,7 @@ kubectl kustomize cluster/                   # render the cluster bundle
 
 ## Architecture
 
-A Go service and a Helm chart in `chart/`, plus the cluster bundle in `cluster/`. A mutating webhook adds the delivery pieces to labelled pods; packs vendor nothing. The program layout in the spec lists every package.
+A Go service and a Helm chart in `chart/`, plus the cluster bundle in `cluster/`. A mutating webhook adds the delivery pieces to labelled pods; packs vendor nothing. The program layout in the spec lists every package. This section describes the whole design, which lands one slice at a time ([plan](docs/superpowers/plans/2026-11-20-user-secrets-service.md)): check that a directory exists before relying on it.
 
 The service returns a secret only when three checks hold:
 

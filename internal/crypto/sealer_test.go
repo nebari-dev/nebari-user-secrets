@@ -304,6 +304,64 @@ func TestWrapWithKeyBadKey(t *testing.T) {
 	}
 }
 
+// Each layer's owner binding is tested on its own: end to end, either one
+// alone would hide the loss of the other.
+func TestEachLayerBindsOwner(t *testing.T) {
+	ctx := context.Background()
+	sharedDEK := NewSealer(shortDEKKEK{32}, crand.Reader) // the same data key for every owner
+	sealed, err := sharedDEK.Seal(ctx, &model.OwnerRecord{OwnerSub: "sub-a"}, "n", []byte("v"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped, err := WrapWithKey(testKey(1), testKey(9), "sub-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	openValue := func(owner string) error {
+		_, err := sharedDEK.Open(ctx, &model.OwnerRecord{OwnerSub: owner}, model.SecretEntry{Name: "n", Sealed: sealed})
+		return err
+	}
+	unwrapKey := func(owner string) error {
+		_, err := UnwrapWithKey(testKey(1), wrapped, owner)
+		return err
+	}
+	tests := []struct {
+		name  string
+		open  func(owner string) error
+		owner string
+		want  error
+	}{
+		{"value, same owner", openValue, "sub-a", nil},
+		{"value, other owner", openValue, "sub-b", ErrDecrypt},
+		{"wrapped key, same owner", unwrapKey, "sub-a", nil},
+		{"wrapped key, other owner", unwrapKey, "sub-b", ErrDecrypt},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.open(tt.owner); !errors.Is(err, tt.want) {
+				t.Fatalf("got %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+// Every user's data key is wrapped under the one master key, so a repeated
+// nonce here would break GCM for all of them.
+func TestWrapNonceIsFresh(t *testing.T) {
+	seen := map[string]bool{}
+	for range 100 {
+		ct, err := WrapWithKey(testKey(1), testKey(9), "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := string(ct[:nonceSize])
+		if seen[nonce] {
+			t.Fatalf("nonce %x repeated", nonce)
+		}
+		seen[nonce] = true
+	}
+}
+
 func TestMemoryKEKPrimaryAndWrap(t *testing.T) {
 	ctx := context.Background()
 	kek := NewMemoryKEK(map[string][]byte{"k1": testKey(1)}, "missing")
