@@ -408,6 +408,11 @@ func TestRetireAfterRotate(t *testing.T) {
 	if _, err := RotateKEK(ctx, e.st, e.kek, e.sealer, e.audit, "admin"); err != nil {
 		t.Fatal(err)
 	}
+	if err := RetireKEK(ctx, e.st, e.kek, old); err == nil {
+		t.Fatal("retire right after rotate must be refused: a write in flight may still use the key")
+	}
+	assertValuesOpen(t, e)
+	e.kek.Now = func() time.Time { return time.Now().Add(10 * time.Minute) }
 	if err := RetireKEK(ctx, e.st, e.kek, old); err != nil {
 		t.Fatalf("retire after rotate: %v", err)
 	}
@@ -432,8 +437,9 @@ func TestRetireRefusedWhileInUse(t *testing.T) {
 	if _, err := e.kek.AddKey(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := RetireKEK(ctx, e.st, e.kek, old); err == nil {
-		t.Fatal("retire must be refused while records use the key")
+	e.kek.Now = func() time.Time { return time.Now().Add(10 * time.Minute) }
+	if err := RetireKEK(ctx, e.st, e.kek, old); err == nil || !strings.Contains(err.Error(), "still used by") {
+		t.Fatalf("err = %v: retire must be refused while records use the key", err)
 	}
 	assertValuesOpen(t, e)
 }
@@ -452,6 +458,7 @@ func TestRetireKeepsKeyWhenUsageUnknown(t *testing.T) {
 			if _, err := e.kek.AddKey(ctx); err != nil {
 				t.Fatal(err)
 			}
+			e.kek.Now = func() time.Time { return time.Now().Add(10 * time.Minute) }
 			failing := true
 			e.cs.PrependReactor(tt.verb, "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				if g, ok := a.(k8stesting.GetAction); !failing || (ok && g.GetName() == kekName) {

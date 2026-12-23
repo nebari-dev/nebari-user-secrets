@@ -140,7 +140,8 @@ func RotateKEK(ctx context.Context, s Store, k KEK, seal *crypto.Sealer, a crypt
 	return Report{Rewrapped: rewrapped, ByKEK: by}, nil
 }
 
-// RetireKEK removes master key id. It refuses while any record uses it.
+// RetireKEK removes master key id. It refuses while any record uses it,
+// and for a few minutes after a rotation (see crypto.KubernetesKEK.Retire).
 func RetireKEK(ctx context.Context, s Store, k KEK, id string) error {
 	ctx, sp := span(ctx, "RetireKEK")
 	defer sp.End()

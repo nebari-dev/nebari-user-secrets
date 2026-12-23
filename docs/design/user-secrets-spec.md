@@ -305,9 +305,9 @@ Every scheduler and worker pod resolves at its own start, so workers added hours
 - **Values.** Each value is sealed with AES-256-GCM under the data key, with a random 96-bit nonce and associated data `"nebari-user-secrets/v1"`, `sub` and the secret name, each length-prefixed so no two inputs encode the same, so a ciphertext moved to another secret or another user fails to open. Nonces are random; a data key seals at most a few thousand values over its life (50 secrets, rotations), far below the 2^32 bound for random GCM nonces.
 - **Master key (KEK) behind `KeyEncryptionKey`.** The MVP implementation, `kubernetes`, keeps 256-bit master keys in the Secret `user-secrets-kek` in the service namespace: one entry per master-key id holding that key, plus `primary` naming the id used for new wraps; wrapping is AES-256-GCM with the owner's `sub` as associated data. Cloud KMS implementations are follow-ups (see "Future-proofing"); with AWS KMS, for example, the `sub` would be the encryption context, and every unwrap would appear in CloudTrail.
 - **Bootstrap.** On start, a replica reads `user-secrets-kek`. If it is missing and a successful list shows no `us-*` record, the replica creates it (creation is atomic, so a second replica gets `AlreadyExists` and reads the first one's key). If it is missing while any record exists, or the list fails, the service never generates a new one: resolve and the management API return `503 kek_unavailable` and a `kek_unavailable` audit line is logged. The chart does not template this Secret, so Argo CD neither tracks, prunes nor reverts it.
-- **Rotation.** `user-secrets admin rotate-kek` (the service binary, run as a one-off Job by an admin) adds a new master key, makes it `primary`, and rewraps every record's data key, one record at a time with `resourceVersion` concurrency; it reports how many records still use each older id, and `user-secrets admin retire-kek <id>` removes an id only when none do. Reads keep working throughout, because each record names its master key. `user-secrets admin rotate-dek [--owner <sub>]` replaces data keys and re-encrypts values, for a suspected data-key exposure.
+- **Rotation.** `user-secrets admin rotate-kek` (the service binary, run as a one-off Job by an admin) adds a new master key, makes it `primary`, and rewraps every record's data key, one record at a time with `resourceVersion` concurrency; it reports how many records still use each older id, and `user-secrets admin retire-kek <id>` removes an id only when none do and the primary is at least 5 minutes old, so that no write in flight still uses it. Reads keep working throughout, because each record names its master key. `user-secrets admin rotate-dek [--owner <sub>]` replaces data keys and re-encrypts values, for a suspected data-key exposure.
 - **Backup.** Losing `user-secrets-kek` loses every secret. Until Nebari backs up Kubernetes objects, the operations guide tells admins to back it up separately from any copy of the records, and a backup of the records alone holds no readable value.
-- **Not protected.** A principal that can read Secrets in the service namespace (the service and cluster admins) can read both the master key and the records; that is the admin exception in the threat model.
+- **Not protected.** A principal that can read Secrets in the service namespace (the service and cluster admins) can read both the master key and the records; that is the admin exception in the threat model. A principal that can write them is trusted as fully; see "Threat model" in the design doc.
 
 ## Management API
 
@@ -344,7 +344,7 @@ Enforcement: the service validates the suffix and applies the prefix at write an
 
 - `secret_read`, one line per secret returned: `{"event":"secret_read","owner_sub":..,"reader_sub":..,"secret":<name>,"app":..,"pod":"<ns>/<name>","pod_uid":..,"sa":..,"guard":"enforced"|"overridden","ts":..}`.
 - `resolve_denied`: pod, sa, reason (`not_pod_bound`, `uid_mismatch`, `not_annotated`, `not_registered`, `pod_predates_guard`, `guard_not_verified`).
-- `secret_write` for management API writes, with owner, actor, secret and action.
+- `secret_write` for management API writes, with owner, actor, secret and action (`create`, `update`, `rotate` or `delete`; with `_unconfirmed` appended when the Kubernetes API did not say whether the write was stored).
 - `guard_state` on every state change (`verified`, `confirmed_bad` with reason, `unknown`, `overridden`).
 - `key_event` for master-key and data-key operations: `kek_created`, `kek_rotated` (new id, records rewrapped), `kek_retired`, `dek_rotated` (owner), `kek_unavailable`, and `decrypt_failed` (owner, secret, no detail that could help an attacker), with the actor for admin commands.
 - Logging is configured at the service entrypoint (JSON to stdout), and a test asserts lines are emitted through the real logging configuration. Never logged: values, tokens.
@@ -454,7 +454,7 @@ Already established by the policy test matrix: TokenReview of a pod-bound token 
 - `GET /api/v1/apps` → `200 {"apps": [<app id>, ...]}`, the registered apps a binding may name.
 - `GET /api/v1/status` → `200 {"guard": {"state", "mode", "reason"}}`, so the landing page can show the admin notice. It is returned to any authenticated user, since it only says whether delivery is working; the landing page decides who sees the notice.
 
-Errors carry an `APIError` body, `{"error": "<code>", "detail": "..."}`: `401 invalid_token` (bad token, wrong `azp`, or not an access token); `400 invalid_name`, `invalid_suffix`, `unknown_app`, `grants_not_supported`, `limit_exceeded`; `404 not_found`; `409 env_conflict` (that suffix is already bound for that app); `503 kubernetes_unavailable`, `kek_unavailable`. No response contains a value.
+Errors carry an `APIError` body, `{"error": "<code>", "detail": "..."}`: `401 invalid_token` (bad token, wrong `azp`, or not an access token); `400 invalid_name`, `invalid_suffix`, `unknown_app`, `grants_not_supported`, `limit_exceeded`, `value_required` (create without `value_b64`), `invalid_value` (`value_b64` not standard base64, or empty), `invalid_request` (malformed JSON, unknown fields or trailing data); `404 not_found`; `405 method_not_allowed` (with `Allow`); `409 env_conflict` (that suffix is already bound for that app); `413 request_too_large` (body over 64 KiB); `500 internal`; `503 kubernetes_unavailable`, `kek_unavailable`. `value_b64` absent or `null` keeps the stored value; `""` is rejected so an untouched form field cannot wipe a secret. No response contains a value.
 
 **Hub identity endpoint.** `GET /hub/api/user-secrets/identity` with `Authorization: token <JupyterHub token>`. Promises: `200 {"sub": "<sub>"}` for the token's owner. Errors: `403` missing scope or the hub rejected the token (expired Keycloak session), `404` no `sub` in `auth_state`. Never another user's `sub`, never a token.
 
@@ -579,8 +579,7 @@ Invariants: `name` unique within a record; within one app, `env` unique across a
 
 ```go
 // internal/auth
-type JWKSSource interface{ Key(ctx context.Context, kid string) (crypto.PublicKey, error) }
-func NewSessionVerifier(jwks JWKSSource, issuers []string, clientID string) *SessionVerifier // clientID: the landing SPA client; azp must equal it
+func NewSessionVerifier(keys oidc.KeySet, issuers []string, clientID string, now func() time.Time) *SessionVerifier // clientID: the landing SPA client; azp must equal it
 func (v *SessionVerifier) Verify(ctx context.Context, bearer string) (model.Principal, error)
 
 // internal/podidentity
@@ -662,9 +661,11 @@ type AuditSink interface {
 func NewSlogAuditSink(l *slog.Logger) *SlogAuditSink
 
 // internal/service
-func NewSecretService(s SecretStore, c *crypto.Sealer, a AuditSink, l Limits) *SecretService
+type Sealer interface { /* NewDataKey, Seal and Open of *crypto.Sealer */ }
+type AppLister interface{ Apps() []model.AppID }
+func NewSecretService(s SecretStore, c Sealer, a AuditSink, apps AppLister, l Limits, now func() time.Time) *SecretService
 func (s *SecretService) ListForOwner(ctx context.Context, u model.Principal) (model.OwnerView, error)
-func (s *SecretService) Upsert(ctx context.Context, u model.Principal, in UpsertInput) error
+func (s *SecretService) Upsert(ctx context.Context, u model.Principal, in UpsertInput) (sum model.SecretSummary, created bool, err error)
 func (s *SecretService) Delete(ctx context.Context, u model.Principal, name string) error
 func (s *SecretService) Resolve(ctx context.Context, c model.PodClaim, g model.GuardMode) ([]model.ResolvedSecret, error)
 

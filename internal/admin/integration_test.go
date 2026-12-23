@@ -82,6 +82,10 @@ func TestKEKRotationOnKind(t *testing.T) {
 	if rep.Rewrapped != 3 || len(rep.ByKEK) != 1 || rep.ByKEK[newID] != 3 {
 		t.Fatalf("report %+v", rep)
 	}
+	if err := RetireKEK(ctx, st, kek, old); err == nil {
+		t.Fatal("retire right after rotate must be refused")
+	}
+	kek.Now = func() time.Time { return time.Now().Add(10 * time.Minute) }
 	if err := RetireKEK(ctx, st, kek, old); err != nil {
 		t.Fatalf("retire after rotate: %v", err)
 	}
