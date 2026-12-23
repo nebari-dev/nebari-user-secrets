@@ -88,6 +88,9 @@ func TestRunRequirePass(t *testing.T) {
 `)
 	goPass := write("pass.json", `{"Action":"pass","Test":"TestGo"}`+"\n")
 	goSkip := write("skip.json", `{"Action":"skip","Test":"TestGo"}`+"\n")
+	otherFailed := write("other.json",
+		`{"Action":"pass","Test":"TestGo"}`+"\n"+`{"Action":"fail","Test":"TestOther"}`+"\n")
+	noBuild := write("build.json", `{"Action":"pass","Test":"TestGo"}`+"\n"+`{"Action":"fail","Package":"p"}`+"\n")
 	policyPass := write("pass.txt", "== a\nPASS  x\n")
 	policyNone := write("none.txt", "== a\n")
 	t.Chdir(dir)
@@ -100,6 +103,8 @@ func TestRunRequirePass(t *testing.T) {
 		{name: "Go tests passed", args: []string{"--require-pass", "--results", goPass}},
 		{name: "Go test skipped", args: []string{"--require-pass", "--results", goSkip}, wantErr: true},
 		{name: "Go results missing", args: []string{"--require-pass", "--results", "gone.json"}, wantErr: true},
+		{name: "a test of no check failed", args: []string{"--require-pass", "--results", otherFailed}, wantErr: true},
+		{name: "a package failed", args: []string{"--require-pass", "--results", noBuild}, wantErr: true},
 		{name: "policy section passed", args: []string{"--require-pass", "--policy-results", policyPass}},
 		{name: "policy section without a check", args: []string{"--require-pass", "--policy-results", policyNone},
 			wantErr: true},

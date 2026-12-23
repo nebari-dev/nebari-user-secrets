@@ -162,6 +162,8 @@ func TestUnproven(t *testing.T) {
 	}{
 		{name: "passed", in: catalog.SummaryInput{Tier: 2, Results: both}},
 		{name: "failed", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{"TestUnit": "fail"}}, want: "J1.1"},
+		{name: "a test of no check failed", in: catalog.SummaryInput{Tier: 1,
+			Results: catalog.Results{"TestUnit": "pass", "TestOther": "fail"}}, want: "TestOther"},
 		{name: "skipped", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{"TestUnit": "skip"}}, want: "J1.1"},
 		{name: "never ran", in: catalog.SummaryInput{Tier: 1, Results: catalog.Results{}}, want: "J1.1"},
 		{name: "a Go job does not answer for the policy section",
@@ -192,7 +194,7 @@ func TestParseTestJSON(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "pass, fail, skip; passed and failed subtests and package events ignored",
+			name: "pass, fail, skip and a failed package; passed and failed subtests ignored",
 			in: `{"Action":"run","Package":"p","Test":"TestA"}
 {"Action":"output","Package":"p","Test":"TestA","Output":"=== RUN TestA\n"}
 {"Action":"pass","Package":"p","Test":"TestA/sub","Elapsed":0}
@@ -202,7 +204,7 @@ func TestParseTestJSON(t *testing.T) {
 {"Action":"skip","Package":"p","Test":"TestC","Elapsed":0}
 {"Action":"fail","Package":"p","Elapsed":0}
 `,
-			want: catalog.Results{"TestA": "pass", "TestB": "fail", "TestC": "skip"},
+			want: catalog.Results{"TestA": "pass", "TestB": "fail", "TestC": "skip", "package p": "fail"},
 		},
 		{
 			name: "a skipped subtest makes its test a skip",
@@ -221,6 +223,19 @@ func TestParseTestJSON(t *testing.T) {
 {"Action":"pass","Package":"q","Test":"TestB"}
 `,
 			want: catalog.Results{"TestA": "fail", "TestB": "skip"},
+		},
+		{
+			name: "a package that does not build, one that never finished, and two that did",
+			in: `{"Action":"start","Package":"broken"}
+{"Action":"fail","Package":"broken","Elapsed":0,"FailedBuild":"broken [broken.test]"}
+{"Action":"start","Package":"killed"}
+{"Action":"pass","Package":"killed","Test":"TestA"}
+{"Action":"start","Package":"ok"}
+{"Action":"pass","Package":"ok"}
+{"Action":"start","Package":"no tests"}
+{"Action":"skip","Package":"no tests"}
+`,
+			want: catalog.Results{"TestA": "pass", "package broken": "fail", "package killed": "fail"},
 		},
 		{name: "non-JSON lines are skipped", in: "go: downloading x\n{\"Action\":\"pass\",\"Test\":\"TestA\"}\n",
 			want: catalog.Results{"TestA": "pass"}},

@@ -1,7 +1,7 @@
 // Command summary appends a CI job summary to $GITHUB_STEP_SUMMARY (stdout
 // when unset): the commit, every pin from ci/pins.env and the tier's checks
 // from test/journeys/catalog.yaml with their results. With --require-pass it
-// fails when a covered check did not pass. Run it from the repo root.
+// fails when a covered check did not pass or any test failed. Run it from the repo root.
 package main
 
 import (
@@ -40,7 +40,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&in.Resources, "resources", "", "Tier 3: resource summary, printed verbatim")
 	fs.StringVar(&in.Note, "note", "", "line printed verbatim at the top")
 	fs.BoolVar(&requirePass, "require-pass", false,
-		"fail unless every covered check of the tier passed, counting only the kinds of results given")
+		"fail unless every covered check of the tier passed, counting only the kinds of results given, and no test failed")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
